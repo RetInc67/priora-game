@@ -8,8 +8,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install dependencies
-        run: npm install --legacy-peer-deps
+      - name: Install and Build Web
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+          npx cap sync android
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
