@@ -91,6 +91,8 @@ export interface WorldBuilding {
   pts: Array<[number, number]>;
   h: number;
   aabb: AABB;
+  minY?: number;
+  maxY?: number;
 }
 
 export interface WorldModel {

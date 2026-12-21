@@ -120,6 +120,8 @@ export type FrontAxleSubstepSolver = (
   omegaFR: number,
   tireTorqueFL: number,
   tireTorqueFR: number,
+  brakeCapFL?: number,
+  brakeCapFR?: number,
 ) => number;
 
 export interface StepEnvironmentOptions {
@@ -348,16 +350,32 @@ export function createCarChassisState(spawn: {
   };
 }
 
-// Pre-computed wheel mount offsets relative to CoG (matches 60/40 static load distribution)
+// Pre-computed wheel mount offsets relative to CoG (matches 60/40 static load distribution and 1410/1380 mm tracks)
 const L = PRIORA_PHYSICS.chassis.wheelbaseM;
-const HALF_TRACK = PRIORA_PHYSICS.chassis.trackWidthM * 0.5;
-const Z_FRONT = L * (1 - PRIORA_PHYSICS.chassis.frontWeightRatio); // +0.996 m
-const Z_REAR = -L * PRIORA_PHYSICS.chassis.frontWeightRatio; // -1.494 m
+const HALF_TRACK_FRONT = PRIORA_PHYSICS.chassis.frontTrackWidthM * 0.5;
+const HALF_TRACK_REAR = PRIORA_PHYSICS.chassis.rearTrackWidthM * 0.5;
+const Z_FRONT = L * (1 - PRIORA_PHYSICS.chassis.frontWeightRatio); // +0.9968 m
+const Z_REAR = -L * PRIORA_PHYSICS.chassis.frontWeightRatio; // -1.4952 m
 const WHEEL_MOUNTS: ReadonlyArray<{x: number; z: number; isFront: boolean}> = [
-  {x: +HALF_TRACK, z: Z_FRONT, isFront: true}, // FL
-  {x: -HALF_TRACK, z: Z_FRONT, isFront: true}, // FR
-  {x: +HALF_TRACK, z: Z_REAR, isFront: false}, // RL
-  {x: -HALF_TRACK, z: Z_REAR, isFront: false}, // RR
+  {x: +HALF_TRACK_FRONT, z: Z_FRONT, isFront: true}, // FL
+  {x: -HALF_TRACK_FRONT, z: Z_FRONT, isFront: true}, // FR
+  {x: +HALF_TRACK_REAR, z: Z_REAR, isFront: false}, // RL
+  {x: -HALF_TRACK_REAR, z: Z_REAR, isFront: false}, // RR
+];
+
+// 10-point rigid body collision hull relative to CoG (y=0.48 m, total car height=1.42 m, length=4.35 m, width=1.68 m)
+// Covers roof corners, hood/front bumper, trunk/rear bumper, and lower side sills for accurate rollover collisions.
+const CHASSIS_HULL_POINTS: ReadonlyArray<{x: number; y: number; z: number}> = [
+  {x: +0.62, y: 0.92, z: +0.52}, // roof front-left (A-pillar top)
+  {x: -0.62, y: 0.92, z: +0.52}, // roof front-right
+  {x: +0.62, y: 0.92, z: -1.02}, // roof rear-left (C-pillar top)
+  {x: -0.62, y: 0.92, z: -1.02}, // roof rear-right
+  {x: +0.76, y: 0.34, z: +1.98}, // hood / front bumper left
+  {x: -0.76, y: 0.34, z: +1.98}, // hood / front bumper right
+  {x: +0.74, y: 0.44, z: -1.96}, // trunk / rear bumper left
+  {x: -0.74, y: 0.44, z: -1.96}, // trunk / rear bumper right
+  {x: +0.78, y: -0.28, z: -0.18}, // lower sill mid-left
+  {x: -0.78, y: -0.28, z: -0.18}, // lower sill mid-right
 ];
 
 // Scratch buffers for zero-GC 120 Hz step
@@ -378,6 +396,16 @@ const _rContactZ = [0, 0, 0, 0];
 // Front-axle 6-substep synchronized scratch arrays (FL = 0, FR = 1)
 const _fAirborne = [false, false];
 const _fMaxBrake = [0, 0];
+
+/** Ниже этой скорости ABS отключается, и колёса можно остановить полностью. */
+const ABS_MIN_SPEED_MPS = 1.5;
+const ABS_SLIP_LIMIT = 0.13;
+
+function absActive(wheelSpeedMps: number, groundSpeedMps: number): boolean {
+  const speed = Math.abs(groundSpeedMps);
+  if (speed < ABS_MIN_SPEED_MPS) return false;
+  return (speed - wheelSpeedMps * Math.sign(groundSpeedMps)) / speed > ABS_SLIP_LIMIT;
+}
 const _fWFwdX = [0, 0];
 const _fWFwdY = [0, 0];
 const _fWFwdZ = [0, 0];
@@ -445,7 +473,7 @@ export function stepCarChassis(
     state.linearVel.z * axisLeft.z;
   const speedKmh = Math.hypot(forwardSpeed, lateralSpeed) * 3.6;
 
-  // Steering rate limiter + speed sensitivity
+  // Steering rate limiter + speed sensitivity (EPS) + FWD torque steer on front wheelspin
   const speedFade = 1 / (1 + Math.pow(speedKmh / cfg.steering.highSpeedSteerFadeKmh, 1.45));
   const targetSteerRad = steerInput * cfg.steering.maxWheelSteerRad * speedFade;
   const maxStepSteer = cfg.steering.steerRateRadPerSec * dt;
@@ -458,13 +486,30 @@ export function stepCarChassis(
     state.steerCenterRad += clamp(steerDiff, -maxStepSteer, maxStepSteer);
   }
 
+  // FWD torque steer: under hard 1st/2nd-gear wheelspin or asymmetric FL/FR traction, wheel pulls slightly
+  const driveTorqueEst = env.frontAxleTorqueOverrideNm ?? state.wheels[0].forceLongN * R + state.wheels[1].forceLongN * R;
+  const maxFrontSlip = Math.max(Math.abs(state.wheels[0].slipRatio), Math.abs(state.wheels[1].slipRatio));
+  if (driveTorqueEst > 280 && maxFrontSlip > 0.05 && speedKmh > 1.5 && speedKmh < 75) {
+    const torqueFactor = clamp((driveTorqueEst - 280) / 900, 0, 1);
+    const spinFactor = clamp((maxFrontSlip - 0.05) / 0.25, 0, 1);
+    const asymSlip = clamp(state.wheels[1].slipRatio - state.wheels[0].slipRatio, -0.5, 0.5);
+    // Unequal-length driveshafts give a mild right pull (-0.08) + traction asymmetry kick
+    const pullSign = asymSlip * 1.4 - 0.08;
+    const driverHoldDamp = 1 - 0.65 * Math.min(1, Math.abs(steerInput));
+    state.steerCenterRad = clamp(
+      state.steerCenterRad + pullSign * torqueFactor * spinFactor * cfg.steering.torqueSteerStrength * driverHoldDamp * dt,
+      -cfg.steering.maxWheelSteerRad,
+      cfg.steering.maxWheelSteerRad,
+    );
+  }
+
   // Ackermann geometry for FL (+X) and FR (-X)
   let steerFL = state.steerCenterRad;
   let steerFR = state.steerCenterRad;
   if (Math.abs(state.steerCenterRad) > 1e-4) {
     const turnRadius = cfg.chassis.wheelbaseM / Math.tan(Math.abs(state.steerCenterRad));
-    const inner = Math.atan(cfg.chassis.wheelbaseM / Math.max(0.35, turnRadius - HALF_TRACK));
-    const outer = Math.atan(cfg.chassis.wheelbaseM / (turnRadius + HALF_TRACK));
+    const inner = Math.atan(cfg.chassis.wheelbaseM / Math.max(0.35, turnRadius - HALF_TRACK_FRONT));
+    const outer = Math.atan(cfg.chassis.wheelbaseM / (turnRadius + HALF_TRACK_FRONT));
     if (state.steerCenterRad > 0) {
       steerFL = inner;
       steerFR = outer;
@@ -514,7 +559,7 @@ export function stepCarChassis(
     w.compressionFromRestM = compFromRest;
     _compFromRest[i] = compFromRest;
 
-    if (compFromRest < -cfg.suspension.maxDroopM) {
+    if (axisUp.y < 0.12 || compFromRest < -cfg.suspension.maxDroopM) {
       w.grounded = false;
       w.visualTravelOffsetM = -cfg.suspension.maxDroopM;
       _springPlusDamper[i] = 0;
@@ -744,6 +789,14 @@ export function stepCarChassis(
       _fSumFy[i] += fySub;
     }
 
+    const absRel0 =
+      cfg.brakes.absEnabled &&
+      !_fAirborne[0] &&
+      absActive(state.wheels[0].angularVelRadPerSec * R, _fVLong[0]);
+    const absRel1 =
+      cfg.brakes.absEnabled &&
+      !_fAirborne[1] &&
+      absActive(state.wheels[1].angularVelRadPerSec * R, _fVLong[1]);
     const subDrivePerWheel = env.frontAxleSubstepSolver
       ? 0.5 *
         env.frontAxleSubstepSolver(
@@ -752,6 +805,8 @@ export function stepCarChassis(
           state.wheels[1].angularVelRadPerSec,
           _fAirborne[0] ? 0 : _fSubFx[0] * R + _fRollingResTorque[0],
           _fAirborne[1] ? 0 : _fSubFx[1] * R + _fRollingResTorque[1],
+          _fAirborne[0] || absRel0 ? 0 : _fMaxBrake[0],
+          _fAirborne[1] || absRel1 ? 0 : _fMaxBrake[1],
         )
       : perFrontWheelDriveTorque;
 
@@ -779,7 +834,12 @@ export function stepCarChassis(
       }
       const omegaFree =
         w.angularVelRadPerSec + ((netDriveOnWheel / Iw) * subDt) / (1 + alphaImp);
-      const maxBrakeDelta = (_fMaxBrake[i] / Iw) * subDt;
+      // ABS (только если включено в конфигурации; штатная ВАЗ-2170 без ABS допускает блокировку передка раньше зада)
+      const absRelease =
+        cfg.brakes.absEnabled &&
+        !_fAirborne[i] &&
+        absActive(w.angularVelRadPerSec * R, _fVLong[i]);
+      const maxBrakeDelta = absRelease ? 0 : (_fMaxBrake[i] / Iw) * subDt;
       if (Math.abs(omegaFree) <= maxBrakeDelta) {
         w.angularVelRadPerSec = 0;
       } else {
@@ -985,7 +1045,9 @@ export function stepCarChassis(
       }
       const omegaFree =
         w.angularVelRadPerSec + ((netDriveOnWheel / Iw) * subDt) / (1 + alphaImp);
-      const maxBrakeDelta = (maxBrakeNm / Iw) * subDt;
+      const absRelease =
+        cfg.brakes.absEnabled && !handbrake && absActive(w.angularVelRadPerSec * R, vLong);
+      const maxBrakeDelta = absRelease ? 0 : (maxBrakeNm / Iw) * subDt;
       if (Math.abs(omegaFree) <= maxBrakeDelta) {
         w.angularVelRadPerSec = 0;
       } else {
@@ -1121,12 +1183,85 @@ export function stepCarChassis(
   const newUp = rotateVecByQuat(0, 1, 0, state.orientation);
   const newFwd = rotateVecByQuat(0, 0, 1, state.orientation);
 
-  // Hard ground floor safeguard: chassis sill never penetrates below ground surface
-  const centerSurf = sampler(state.cogPosition.x, state.cogPosition.z, state.cogPosition.y - cogH);
-  const minCenterCogY = centerSurf.height + 0.19;
-  if (state.cogPosition.y < minCenterCogY) {
-    state.cogPosition.y = minCenterCogY;
-    if (state.linearVel.y < 0) state.linearVel.y = 0;
+  // Full 3D oriented chassis/roof collision hull (relative to CoG in local +X left, +Y up, +Z forward)
+  // Prevents roof, pillars, hood, trunk, or sills from penetrating the ground during rollovers.
+  let maxPen = 0;
+  let bestHitNx = 0;
+  let bestHitNy = 1;
+  let bestHitNz = 0;
+  for (let p = 0; p < CHASSIS_HULL_POINTS.length; p++) {
+    const pt = CHASSIS_HULL_POINTS[p];
+    const rx = newLeft.x * pt.x + newUp.x * pt.y + newFwd.x * pt.z;
+    const ry = newLeft.y * pt.x + newUp.y * pt.y + newFwd.y * pt.z;
+    const rz = newLeft.z * pt.x + newUp.z * pt.y + newFwd.z * pt.z;
+    const wx = state.cogPosition.x + rx;
+    const wy = state.cogPosition.y + ry;
+    const wz = state.cogPosition.z + rz;
+
+    const surf = sampler(wx, wz, wy);
+    const pen = surf.height + 0.025 - wy;
+    if (pen <= 0) continue;
+
+    const nx = surf.normal.x;
+    const ny = surf.normal.y;
+    const nz = surf.normal.z;
+    if (pen > maxPen) {
+      maxPen = pen;
+      bestHitNx = nx;
+      bestHitNy = ny;
+      bestHitNz = nz;
+    }
+
+    // Contact point velocity: v + omega x r
+    const vx = state.linearVel.x + (state.angularVel.y * rz - state.angularVel.z * ry);
+    const vy = state.linearVel.y + (state.angularVel.z * rx - state.angularVel.x * rz);
+    const vz = state.linearVel.z + (state.angularVel.x * ry - state.angularVel.y * rx);
+    const vn = vx * nx + vy * ny + vz * nz;
+
+    if (vn < 0) {
+      // Effective inverse mass along normal including angular term (isotropic approximation for stability)
+      const rCrossNx = ry * nz - rz * ny;
+      const rCrossNy = rz * nx - rx * nz;
+      const rCrossNz = rx * ny - ry * nx;
+      const invI = 1 / 1200;
+      const angTerm = (rCrossNx * rCrossNx + rCrossNy * rCrossNy + rCrossNz * rCrossNz) * invI;
+      const invEffMass = 1 / mass + angTerm;
+      const restitution = vn < -1.5 ? 0.14 : 0.0;
+      const jn = (-(1 + restitution) * vn) / invEffMass;
+
+      state.linearVel.x += (jn * nx) / mass;
+      state.linearVel.y += (jn * ny) / mass;
+      state.linearVel.z += (jn * nz) / mass;
+
+      state.angularVel.x += rCrossNx * jn * invI;
+      state.angularVel.y += rCrossNy * jn * invI;
+      state.angularVel.z += rCrossNz * jn * invI;
+
+      // Sliding friction against asphalt/ground when scraping on roof or side
+      const tvx = vx - vn * nx;
+      const tvy = vy - vn * ny;
+      const tvz = vz - vn * nz;
+      const tSpeed = Math.hypot(tvx, tvy, tvz);
+      if (tSpeed > 0.05) {
+        const tx = tvx / tSpeed;
+        const ty = tvy / tSpeed;
+        const tz = tvz / tSpeed;
+        const jt = Math.min(jn * 0.45, (tSpeed / invEffMass) * 0.45);
+        state.linearVel.x -= (jt * tx) / mass;
+        state.linearVel.y -= (jt * ty) / mass;
+        state.linearVel.z -= (jt * tz) / mass;
+      }
+
+      // Gently damp chaotic spin while scraping inverted on the ground
+      state.angularVel.x *= 0.96;
+      state.angularVel.z *= 0.96;
+    }
+  }
+  if (maxPen > 0) {
+    state.cogPosition.x += bestHitNx * maxPen;
+    state.cogPosition.y += bestHitNy * maxPen;
+    state.cogPosition.z += bestHitNz * maxPen;
+    if (state.linearVel.y < 0 && bestHitNy > 0.5) state.linearVel.y *= 0.25;
   }
 
   // 7. Static building footprint collisions
@@ -1142,6 +1277,7 @@ export function stepCarChassis(
       cfg.chassis.widthM * 0.5,
       cfg.chassis.lengthM * 0.5,
       env.world,
+      state.cogPosition.y - cfg.chassis.cogHeightM,
     );
     if (col.hit) {
       collided = true;

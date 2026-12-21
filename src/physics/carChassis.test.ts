@@ -320,3 +320,59 @@ test('9. Fixed 120 Hz accumulator yields frame-rate-independent simulation (30 F
     `30Hz vs 144Hz mismatch: dz=${Math.abs(at30.rootPosition.z - at144.rootPosition.z)}, dv=${Math.abs(at30.telemetry.speedKmh - at144.telemetry.speedKmh)}`,
   );
 });
+
+test('10. Inverted rollover: roof collision hull prevents ground penetration and settles calmly', () => {
+  const car = createCarChassisState({x: 0, y: 0, z: 0, heading: 0, dropHeightM: 0.8});
+  // Flip upside down around local Z (forward) axis: 180° roll -> up axis becomes (0, -1, 0)
+  car.orientation = {x: 0, y: 0, z: 1, w: 0};
+  car.cogPosition.y = 1.65;
+  car.linearVel = {x: 0, y: 0, z: 2.5};
+  car.angularVel = {x: 0, y: 0, z: 0};
+
+  let minCogY = Infinity;
+  for (let i = 0; i < 360; i++) {
+    stepCarChassis(car, {throttle: 0, brake: 0, steer: 0, handbrake: false}, FIXED_DT, {
+      sampler: flatAsphalt,
+    });
+    assert.ok(Number.isFinite(car.cogPosition.y), 'CoG Y must stay finite during rollover');
+    if (car.cogPosition.y < minCogY) minCogY = car.cogPosition.y;
+  }
+
+  // Roof collision points sit at local y = +0.92 m above CoG -> inverted CoG must stay around >= 0.88 m above y=0
+  assert.ok(
+    minCogY >= 0.85,
+    `Roof must not penetrate ground during inverted rollover, minCogY=${minCogY.toFixed(3)}m`,
+  );
+  assert.ok(
+    car.telemetry.speedMps < 1.2,
+    `Sliding roof friction should slow and settle car, speed=${car.telemetry.speedMps.toFixed(2)}m/s`,
+  );
+});
+
+test('11. Low curb-height thin barrier stops car from driving off road into lawn', () => {
+  const curbWorld: CityData = {
+    roads: [{kind: 'primary', name: 'Curb Test', pts: [[0, -20], [0, 20]]}],
+    buildings: [{pts: [[6.0, -20], [6.4, -20], [6.4, 20], [6.0, 20]], h: 0.55}],
+  };
+  const world = buildWorld(curbWorld);
+  const car = createCarChassisState({
+    x: 1.5,
+    y: 0.02,
+    z: 0,
+    heading: 0, // +X toward thin curb barrier at x=6.0
+    initialSpeedMps: 6,
+  });
+
+  for (let i = 0; i < 240; i++) {
+    stepCarChassis(car, {throttle: 0.35, brake: 0, steer: 0, handbrake: false}, FIXED_DT, {
+      sampler: flatAsphalt,
+      world,
+    });
+  }
+
+  assert.ok(
+    car.cogPosition.x < 6.05,
+    `Car must be stopped by low curb barrier at x=6.0, got x=${car.cogPosition.x.toFixed(2)}`,
+  );
+});
+

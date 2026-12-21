@@ -9,11 +9,14 @@ import {
   Gamepad2,
   Gauge,
   KeyRound,
+  Lightbulb,
   Pause,
   Play,
   RotateCcw,
   Settings,
   SlidersHorizontal,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {PRIORA_PHYSICS, type GearId} from './config/prioraPhysics';
@@ -25,6 +28,7 @@ import {
 import {
   mountGameEngine,
   type CameraPresetId,
+  type ChaseDistance,
   type EngineTelemetry,
   type GameEngineHandle,
 } from './engine/gameLoop';
@@ -33,14 +37,6 @@ import {createTouchInputState, type TouchSteerMode} from './input/inputManager';
 
 type GameState = 'title' | 'playing' | 'paused';
 type ControlMode = 'touch' | 'keyboard';
-type ChaseDistance = 'near' | 'medium' | 'far';
-
-// Необязательные методы движка. Пока gameLoop.ts их не реализует,
-// соответствующие пункты меню отмечены как недоступные.
-type CameraExtensions = {
-  setChaseDistance?: (distance: ChaseDistance) => void;
-  setMouseLook?: (enabled: boolean) => void;
-};
 
 const STORAGE_PRESET_KEY = 'priora_graphics_preset_v1';
 const STORAGE_STEER_MODE_KEY = 'priora_touch_steer_mode_v1';
@@ -48,6 +44,13 @@ const STORAGE_HAPTICS_KEY = 'priora_haptics_v1';
 const STORAGE_CONTROL_MODE_KEY = 'priora_control_mode_v1';
 const STORAGE_PANEL_HIDDEN_KEY = 'priora_touch_panel_hidden_v1';
 const STORAGE_CHASE_DISTANCE_KEY = 'priora_chase_distance_v1';
+const STORAGE_MUTED_KEY = 'priora_audio_muted_v1';
+const STORAGE_STEER_SENS_KEY = 'priora_steer_sensitivity_v1';
+const STORAGE_INTERIOR_CAM_OFFSET_KEY = 'priora_interior_cam_offset_v1';
+const STORAGE_INTERIOR_CAM_HEIGHT_KEY = 'priora_interior_cam_height_v1';
+const STORAGE_CHASE_DIST_OFFSET_KEY = 'priora_chase_dist_offset_v1';
+const STORAGE_CHASE_HEIGHT_OFFSET_KEY = 'priora_chase_height_offset_v1';
+const STORAGE_DRAW_DISTANCE_KEY = 'priora_draw_distance_v1';
 
 function readStorage(key: string): string | null {
   try {
@@ -80,6 +83,7 @@ const KEY_BINDINGS: Array<[string, string]> = [
   ['1–5, R, N', 'Выбор передачи'],
   ['E / Z', 'Переключение передач по порядку'],
   ['K', 'Ключ и стартер'],
+  ['L', 'Фары'],
   ['V или C', 'Смена камеры'],
   ['Esc или P', 'Пауза'],
 ];
@@ -114,6 +118,49 @@ function readSavedHaptics(): boolean {
     // Ignore storage errors
   }
   return true;
+}
+
+function readSavedSteerSensitivity(): number {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_STEER_SENS_KEY);
+    if (raw !== null) {
+      const num = parseFloat(raw);
+      if (Number.isFinite(num) && num >= 0.5 && num <= 2.0) return num;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 1.0;
+}
+
+function readSavedClampedFloat(key: string, min: number, max: number): number {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw !== null) {
+      const num = parseFloat(raw);
+      if (Number.isFinite(num) && num >= min && num <= max) return num;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 0.0;
+}
+
+function readSavedInteriorCamOffset(): number {
+  return readSavedClampedFloat(STORAGE_INTERIOR_CAM_OFFSET_KEY, -0.22, 0.22);
+}
+
+function readSavedDrawDistance(fallback: number): number {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_DRAW_DISTANCE_KEY);
+    if (raw !== null) {
+      const num = parseFloat(raw);
+      if (Number.isFinite(num) && num >= 300 && num <= 1400) return num;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return fallback;
 }
 
 const CAMERA_OPTIONS: Array<{id: CameraPresetId; label: string}> = [
@@ -187,11 +234,34 @@ export default function App() {
   });
   const [touchSteerMode, setTouchSteerMode] = useState<TouchSteerMode>(() => readSavedSteerMode());
   const [hapticsEnabled, setHapticsEnabled] = useState<boolean>(() => readSavedHaptics());
+  const [steerSensitivity, setSteerSensitivity] = useState<number>(() =>
+    readSavedSteerSensitivity(),
+  );
+  const [interiorCamOffset, setInteriorCamOffset] = useState<number>(() =>
+    readSavedInteriorCamOffset(),
+  );
+  const [interiorCamHeight, setInteriorCamHeight] = useState<number>(() =>
+    readSavedClampedFloat(STORAGE_INTERIOR_CAM_HEIGHT_KEY, -0.14, 0.16),
+  );
+  const [chaseDistOffset, setChaseDistOffset] = useState<number>(() =>
+    readSavedClampedFloat(STORAGE_CHASE_DIST_OFFSET_KEY, -1.5, 3.0),
+  );
+  const [chaseHeightOffset, setChaseHeightOffset] = useState<number>(() =>
+    readSavedClampedFloat(STORAGE_CHASE_HEIGHT_OFFSET_KEY, -0.7, 1.8),
+  );
+  const [cameraEditorOpen, setCameraEditorOpen] = useState<boolean>(false);
+  const [drawDistance, setDrawDistance] = useState<number>(() =>
+    readSavedDrawDistance(QUALITY_PRESETS[initialPreset].drawDistance),
+  );
+  const [headlightsOn, setHeadlightsOn] = useState<boolean>(false);
+  const [audioMuted, setAudioMuted] = useState<boolean>(() => readStorage(STORAGE_MUTED_KEY) === '1');
   const [cameraPreset, setCameraPreset] = useState<CameraPresetId>(
     autostart ? 'chase' : 'orbit34',
   );
   const [dockOpen, setDockOpen] = useState<boolean>(false);
-  const [debugOpen, setDebugOpen] = useState<boolean>(false);
+  const [debugOpen, setDebugOpen] = useState<boolean>(
+    () => typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1',
+  );
   const [throttleSlider, setThrottleSlider] = useState<number>(0);
   const [clutchSlider, setClutchSlider] = useState<number | null>(null);
   const [telemetry, setTelemetry] = useState<EngineTelemetry>({
@@ -219,6 +289,26 @@ export default function App() {
   useEffect(() => {
     engineRef.current?.setHapticsEnabled(hapticsEnabled);
   }, [hapticsEnabled]);
+
+  useEffect(() => {
+    engineRef.current?.setSteerSensitivity(steerSensitivity);
+  }, [steerSensitivity]);
+
+  useEffect(() => {
+    engineRef.current?.setInteriorCamOffset(interiorCamOffset);
+  }, [interiorCamOffset]);
+
+  useEffect(() => {
+    engineRef.current?.setInteriorCamHeightOffset(interiorCamHeight);
+  }, [interiorCamHeight]);
+
+  useEffect(() => {
+    engineRef.current?.setChaseCamOffsets(chaseDistOffset, chaseHeightOffset);
+  }, [chaseDistOffset, chaseHeightOffset]);
+
+  useEffect(() => {
+    engineRef.current?.setDrawDistance(drawDistance);
+  }, [drawDistance]);
 
   useEffect(() => {
     const container = mountRef.current;
@@ -249,6 +339,15 @@ export default function App() {
         onCameraChange: (cam) => {
           if (!cancelled) setCameraPreset(cam);
         },
+        onChaseDistanceChange: (dist) => {
+          if (!cancelled) {
+            setChaseDistance(dist);
+            writeStorage(STORAGE_CHASE_DISTANCE_KEY, dist);
+          }
+        },
+        onHeadlightsChange: (on) => {
+          if (!cancelled) setHeadlightsOn(on);
+        },
         onPauseRequest: () => {
           if (!cancelled) {
             setGameState((prev) =>
@@ -273,6 +372,13 @@ export default function App() {
       engineRef.current = engine;
       engine.setPaused(gameState === 'paused');
       engine.setHapticsEnabled(hapticsEnabled);
+      engine.setSteerSensitivity(steerSensitivity);
+      engine.setInteriorCamOffset(interiorCamOffset);
+      engine.setInteriorCamHeightOffset(interiorCamHeight);
+      engine.setChaseCamOffsets(chaseDistOffset, chaseHeightOffset);
+      engine.setDrawDistance(drawDistance);
+      engine.setHeadlights(headlightsOn);
+      engine.setMuted(audioMuted);
       setEngineReady(true);
     });
 
@@ -289,6 +395,7 @@ export default function App() {
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
+    engineRef.current?.unlockAudio();
     setCameraPreset('chase');
     engineRef.current?.setCameraPreset('chase');
     setGameState('playing');
@@ -323,11 +430,15 @@ export default function App() {
   }, [touchControlsVisible]);
 
   useEffect(() => {
-    const engine = engineRef.current as (GameEngineHandle & CameraExtensions) | null;
+    const engine = engineRef.current;
     if (!engineReady || !engine) return;
-    engine.setChaseDistance?.(chaseDistance);
-    engine.setMouseLook?.(controlMode === 'keyboard');
+    engine.setChaseDistance(chaseDistance);
+    engine.setMouseLook(controlMode === 'keyboard');
   }, [engineReady, chaseDistance, controlMode]);
+
+  useEffect(() => {
+    engineRef.current?.setMuted(audioMuted);
+  }, [audioMuted]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -348,17 +459,10 @@ export default function App() {
         handleTogglePause();
         return;
       }
-      // e.code не зависит от раскладки (русская / английская).
-      if (e.code === 'KeyV' && gameState === 'playing' && !e.repeat) {
-        const index = CAMERA_OPTIONS.findIndex((c) => c.id === cameraPreset);
-        const next = CAMERA_OPTIONS[(index + 1) % CAMERA_OPTIONS.length].id;
-        setCameraPreset(next);
-        engineRef.current?.setCameraPreset(next);
-      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [gameState, settingsOpen, cameraPreset, handleStart, handleTogglePause, closeSettings]);
+  }, [gameState, settingsOpen, handleStart, handleTogglePause, closeSettings]);
 
   const handleSelectPreset = (mode: QualityPresetId) => {
     setSelectedPreset(mode);
@@ -387,6 +491,67 @@ export default function App() {
       } catch {
         // Ignore storage errors
       }
+      return next;
+    });
+  };
+
+  const handleChangeSteerSensitivity = (value: number) => {
+    const clamped = Math.max(0.5, Math.min(2.0, Math.round(value * 20) / 20));
+    setSteerSensitivity(clamped);
+    writeStorage(STORAGE_STEER_SENS_KEY, String(clamped));
+    engineRef.current?.setSteerSensitivity(clamped);
+  };
+
+  const handleChangeInteriorCamOffset = (value: number) => {
+    const clamped = Math.max(-0.22, Math.min(0.22, Math.round(value * 50) / 50));
+    setInteriorCamOffset(clamped);
+    writeStorage(STORAGE_INTERIOR_CAM_OFFSET_KEY, String(clamped));
+    engineRef.current?.setInteriorCamOffset(clamped);
+  };
+
+  const handleChangeInteriorCamHeight = (value: number) => {
+    const clamped = Math.max(-0.14, Math.min(0.16, Math.round(value * 50) / 50));
+    setInteriorCamHeight(clamped);
+    writeStorage(STORAGE_INTERIOR_CAM_HEIGHT_KEY, String(clamped));
+    engineRef.current?.setInteriorCamHeightOffset(clamped);
+  };
+
+  const handleChangeChaseOffsets = (dist: number, height: number) => {
+    const clampedDist = Math.max(-1.5, Math.min(3.0, Math.round(dist * 20) / 20));
+    const clampedHeight = Math.max(-0.7, Math.min(1.8, Math.round(height * 20) / 20));
+    setChaseDistOffset(clampedDist);
+    setChaseHeightOffset(clampedHeight);
+    writeStorage(STORAGE_CHASE_DIST_OFFSET_KEY, String(clampedDist));
+    writeStorage(STORAGE_CHASE_HEIGHT_OFFSET_KEY, String(clampedHeight));
+    engineRef.current?.setChaseCamOffsets(clampedDist, clampedHeight);
+  };
+
+  const openLiveCameraEditor = () => {
+    setSettingsOpen(false);
+    engineRef.current?.unlockAudio();
+    if (gameState === 'title') {
+      handleSelectCamera('chase');
+      setGameState('playing');
+    } else if (gameState === 'paused') {
+      setGameState('playing');
+    }
+    if (cameraPreset === 'orbit34') {
+      handleSelectCamera('chase');
+    }
+    setCameraEditorOpen(true);
+  };
+
+  const handleChangeDrawDistance = (value: number) => {
+    const clamped = Math.max(300, Math.min(1400, Math.round(value / 50) * 50));
+    setDrawDistance(clamped);
+    writeStorage(STORAGE_DRAW_DISTANCE_KEY, String(clamped));
+    engineRef.current?.setDrawDistance(clamped);
+  };
+
+  const handleToggleHeadlights = () => {
+    setHeadlightsOn((prev) => {
+      const next = !prev;
+      engineRef.current?.setHeadlights(next);
       return next;
     });
   };
@@ -425,12 +590,16 @@ export default function App() {
     engineRef.current?.setClutchOverride(val);
   };
 
+  const handleToggleMuted = () => {
+    engineRef.current?.unlockAudio();
+    setAudioMuted((prev) => {
+      const next = !prev;
+      writeStorage(STORAGE_MUTED_KEY, next ? '1' : '0');
+      return next;
+    });
+  };
+
   const isPhone = device.formFactor === 'phone';
-  const engineExt = engineReady
-    ? (engineRef.current as (GameEngineHandle & CameraExtensions) | null)
-    : null;
-  const canSetDistance = typeof engineExt?.setChaseDistance === 'function';
-  const canMouseLook = typeof engineExt?.setMouseLook === 'function';
   const phys = telemetry.physics;
   const drive = telemetry.drivetrain;
   const rpmPct = Math.min(100, ((drive?.rpm ?? 0) / 7000) * 100);
@@ -438,7 +607,7 @@ export default function App() {
   const highRpm = (drive?.rpm ?? 0) >= 5200 && !redline;
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#0d1219]">
+    <div className="fixed inset-0 h-dvh w-full overflow-hidden bg-[#0d1219]">
       {/* Isolated WebGL canvas container */}
       <div
         ref={mountRef}
@@ -457,7 +626,7 @@ export default function App() {
               Этап 4 · Кроссплатформенное управление
             </div>
             <div className="mt-1 text-lg font-semibold text-white">
-              Lada Priora · Люксембург
+              Lada Priora · Большой город
             </div>
             <div className="mt-4 h-2 w-full overflow-hidden rounded-full bg-white/10">
               <div
@@ -493,19 +662,19 @@ export default function App() {
       {/* Title Screen */}
       {gameState === 'title' && !loading && !errorMsg && (
         <div
-          className="fixed inset-0 z-20 flex flex-col justify-between p-5 sm:p-8"
+          className="title-screen-pad fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-8"
           style={{
-            paddingTop: 'max(20px, env(safe-area-inset-top))',
-            paddingBottom: 'max(20px, env(safe-area-inset-bottom))',
-            paddingLeft: 'max(20px, env(safe-area-inset-left))',
-            paddingRight: 'max(20px, env(safe-area-inset-right))',
+            paddingTop: 'max(16px, env(safe-area-inset-top))',
+            paddingBottom: 'max(16px, env(safe-area-inset-bottom))',
+            paddingLeft: 'max(16px, env(safe-area-inset-left))',
+            paddingRight: 'max(16px, env(safe-area-inset-right))',
             pointerEvents: 'none',
           }}
         >
           <div className="max-w-lg" style={{pointerEvents: 'auto'}}>
             <svg
               viewBox="0 0 420 96"
-              className="w-72 sm:w-96 drop-shadow-[0_4px_16px_rgba(0,0,0,0.85)]"
+              className="title-logo-svg w-64 sm:w-96 max-w-full drop-shadow-[0_4px_16px_rgba(0,0,0,0.85)]"
               aria-label="Lada Priora 3D"
             >
               <rect x="2" y="10" width="6" height="72" rx="2" fill="#f59e0b" />
@@ -527,18 +696,18 @@ export default function App() {
                 fontWeight="600"
                 letterSpacing="3"
               >
-                LUXEMBOURG · 5MT 1.6 16V
+                BIG CITY · 5MT 1.6 16V
               </text>
             </svg>
-            <div className="mt-4 flex flex-wrap items-center gap-3">
+            <div className="title-actions mt-4 flex flex-wrap items-center gap-2.5 sm:gap-3">
               <button
                 type="button"
                 data-start="true"
                 onClick={handleStart}
-                className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-6 py-3 text-sm sm:text-base font-bold text-slate-950 shadow-lg hover:bg-amber-400 active:bg-amber-600 cursor-pointer"
+                className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-5 sm:px-6 py-2.5 sm:py-3 text-sm sm:text-base font-bold text-slate-950 shadow-lg hover:bg-amber-400 active:bg-amber-600 cursor-pointer"
               >
-                <Play className="h-4 w-4 fill-current" />
-                Выехать на дорогу (Этап 4)
+                <Play className="h-4 w-4 fill-current shrink-0" />
+                Выехать на дорогу
               </button>
               <button
                 type="button"
@@ -546,18 +715,20 @@ export default function App() {
                   e.currentTarget.blur();
                   openSettings();
                 }}
-                className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-[#0f1621]/85 px-4 py-3 text-sm font-semibold text-white hover:bg-[#1a2434] cursor-pointer"
+                className="inline-flex items-center gap-2 rounded-lg border border-white/20 bg-[#0f1621]/85 px-4 py-2.5 sm:py-3 text-sm font-semibold text-white hover:bg-[#1a2434] cursor-pointer"
               >
-                <Settings className="h-4 w-4" />
+                <Settings className="h-4 w-4 shrink-0" />
                 Управление
               </button>
             </div>
           </div>
 
-          <div className="text-xs sm:text-sm text-slate-100 drop-shadow-[0_2px_6px_rgba(0,0,0,0.95)]">
-            {controlMode === 'touch'
-              ? 'Мультитач-педали, руль и кулиса КПП 5+R · Поддержка геймпада'
-              : 'K Ключ/Старт · Shift/Q Сцепление · 1–5/R/N (E/Z) КПП · W/S Газ/Тормоз · A/D Руль · Пробел Ручник · V/C Камера'}
+          <div>
+            <span className="title-hint inline-block max-w-full rounded-lg border border-white/10 bg-[#0b1018]/80 px-3 py-1.5 text-[11px] sm:text-sm text-slate-100 shadow-lg leading-snug">
+              {controlMode === 'touch'
+                ? 'Мультитач-педали, руль и кулиса КПП 5+R · Поддержка геймпада'
+                : 'K Ключ/Старт · Shift Бросить сцепление / Q Плавно · 1–5/R/N (E/Z) КПП · W/S Газ/Тормоз · A/D Руль · Пробел Ручник · V/C Камера · СКМ Обзор'}
+            </span>
           </div>
         </div>
       )}
@@ -565,215 +736,184 @@ export default function App() {
       {/* Playing HUD */}
       {gameState === 'playing' && !loading && !errorMsg && (
         <div
-          className="fixed inset-0 z-10 flex flex-col justify-between"
+          className="hud-pad fixed inset-0 z-10 flex flex-col justify-between"
           style={{
-            paddingTop: 'max(12px, env(safe-area-inset-top))',
-            paddingBottom: 'max(12px, env(safe-area-inset-bottom))',
-            paddingLeft: 'max(12px, env(safe-area-inset-left))',
-            paddingRight: 'max(12px, env(safe-area-inset-right))',
+            paddingTop: 'max(10px, env(safe-area-inset-top))',
+            paddingBottom: 'max(10px, env(safe-area-inset-bottom))',
+            paddingLeft: 'max(10px, env(safe-area-inset-left))',
+            paddingRight: 'max(10px, env(safe-area-inset-right))',
             pointerEvents: 'none',
           }}
         >
-          {/* Top perimeter */}
+          {/* Top perimeter: left utility icons, right instrument cluster (never wraps on 360px) */}
           <div className="flex flex-col gap-1.5">
-          <div className="flex flex-wrap items-start justify-between gap-1.5 sm:gap-2">
-            {/* Compact top-left street & performance cluster */}
-            <div
-              className="max-w-[104px] sm:max-w-none rounded-lg border border-white/15 bg-[#0f1621]/85 px-2 py-1.5 sm:px-3 sm:py-2 text-[10px] sm:text-xs text-slate-100"
-              style={{pointerEvents: 'auto'}}
-            >
-              <div className="flex items-center gap-1.5 sm:gap-2 font-semibold text-amber-400">
-                <Gauge className="h-3 w-3 sm:h-3.5 sm:w-3.5 shrink-0" />
-                <span className="truncate">{telemetry.streetName}</span>
-              </div>
-              <div className="mt-0.5 sm:mt-1 flex flex-wrap items-center gap-x-2 sm:gap-x-3 gap-y-0.5 text-[10px] sm:text-[11px] text-slate-300 tabular-nums">
-                <span>{telemetry.fps} FPS</span>
-                <span className="hidden sm:inline">Физика {telemetry.fixedHz} Гц</span>
-                <span>{QUALITY_PRESETS[telemetry.activePreset].label}</span>
-                {!isPhone && <span className="hidden md:inline">Draw calls: {telemetry.drawCalls}</span>}
-              </div>
-              {telemetry.gamepadConnected && (
-                <div className="mt-1 flex items-center gap-1.5 text-[10px] font-medium text-emerald-300">
-                  <Gamepad2 className="h-3 w-3 shrink-0" />
-                  <span className="truncate max-w-[140px] sm:max-w-[180px]">{telemetry.gamepadName}</span>
-                </div>
-              )}
+          <div className="flex items-start justify-between gap-2">
+            {/* Top-left compact utility icons */}
+            <div className="flex items-center gap-1 sm:gap-1.5">
+              <button
+                type="button"
+                aria-label={audioMuted ? 'Включить звук' : 'Выключить звук'}
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  handleToggleMuted();
+                }}
+                className="flex h-8 w-8 sm:h-10 sm:w-10 items-center justify-center rounded-lg border border-white/15 bg-[#0f1621]/85 text-white hover:bg-[#1a2434] cursor-pointer"
+                style={{pointerEvents: 'auto'}}
+              >
+                {audioMuted ? <VolumeX className="h-4 w-4 text-rose-400" /> : <Volume2 className="h-4 w-4" />}
+              </button>
+              <button
+                type="button"
+                aria-label={headlightsOn ? 'Выключить фары' : 'Включить фары'}
+                aria-pressed={headlightsOn}
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  handleToggleHeadlights();
+                }}
+                className={`flex h-8 w-8 sm:h-10 sm:w-10 items-center justify-center rounded-lg border cursor-pointer ${
+                  headlightsOn
+                    ? 'border-amber-400/70 bg-amber-500/25 text-amber-300'
+                    : 'border-white/15 bg-[#0f1621]/85 text-white hover:bg-[#1a2434]'
+                }`}
+                style={{pointerEvents: 'auto'}}
+              >
+                <Lightbulb className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="Управление"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  openSettings();
+                }}
+                className="flex h-8 w-8 sm:h-10 sm:w-10 items-center justify-center rounded-lg border border-white/15 bg-[#0f1621]/85 text-white hover:bg-[#1a2434] cursor-pointer"
+                style={{pointerEvents: 'auto'}}
+              >
+                <Settings className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="Пауза"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  handleTogglePause();
+                }}
+                className="flex h-8 w-8 sm:h-10 sm:w-10 items-center justify-center rounded-lg border border-white/15 bg-[#0f1621]/85 text-white hover:bg-[#1a2434] cursor-pointer"
+                style={{pointerEvents: 'auto'}}
+              >
+                <Pause className="h-4 w-4" />
+              </button>
             </div>
 
             {/* Top-right instrument cluster (Speed, Tachometer, Gear, Ignition) & anchored debug drawer */}
-            <div className="flex flex-col items-end gap-1.5 sm:gap-2">
-              <div className="flex items-start gap-1.5 sm:gap-2">
-                <div
-                  className="rounded-lg border border-white/15 bg-[#0f1621]/85 px-2 py-1 sm:px-3 sm:py-1.5 text-white tabular-nums"
-                  style={{pointerEvents: 'auto'}}
-                >
-                  <div className="flex items-center gap-1.5 sm:gap-2.5">
-                    <div className="flex items-baseline gap-1 sm:gap-1.5">
-                      <span className="text-lg sm:text-3xl font-extrabold leading-none">
-                        {Math.round(phys?.speedKmh ?? 0)}
-                      </span>
-                      <span className="whitespace-nowrap text-[9px] sm:text-[11px] font-semibold uppercase tracking-wider text-slate-300">
-                        км/ч
-                      </span>
-                    </div>
+            <div className="flex flex-col items-end gap-1.5 min-w-0">
+              <div
+                className="rounded-lg border border-white/15 bg-[#0f1621]/85 px-2 py-1 sm:px-3 sm:py-1.5 text-white tabular-nums"
+                style={{pointerEvents: 'auto'}}
+              >
+                <div className="flex items-center gap-1.5 sm:gap-2.5">
+                  <div className="flex items-baseline gap-0.5 sm:gap-1.5">
+                    <span className="text-lg sm:text-3xl font-extrabold leading-none">
+                      {Math.round(phys?.speedKmh ?? 0)}
+                    </span>
+                    <span className="whitespace-nowrap text-[9px] sm:text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                      км/ч
+                    </span>
+                  </div>
 
-                    <div className="flex items-center gap-1 rounded-md border border-white/15 bg-white/8 px-1.5 sm:px-2 py-0.5">
-                      <span
-                        data-testid="gear-indicator"
-                        className={`text-sm sm:text-lg font-extrabold leading-none ${
-                          drive?.gear === 'R'
-                            ? 'text-rose-400'
-                            : drive?.gear === 'N'
-                              ? 'text-emerald-400'
-                              : 'text-amber-400'
-                        }`}
-                      >
-                        {drive?.gear ?? 'N'}
-                      </span>
-                      {drive?.shiftHint === 'UP' && (
-                        <span className="text-xs font-extrabold text-emerald-400" title="Переключитесь выше">
-                          ↑
-                        </span>
-                      )}
-                      {drive?.shiftHint === 'DOWN' && (
-                        <span className="text-xs font-extrabold text-amber-300" title="Понизьте передачу">
-                          ↓
-                        </span>
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      data-testid="ignition-btn"
-                      tabIndex={-1}
-                      onClick={(e) => {
-                        e.currentTarget.blur();
-                        engineRef.current?.triggerIgnitionAction();
-                      }}
-                      className={`inline-flex items-center gap-1 rounded-md px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-bold uppercase cursor-pointer ${
-                        drive?.ignition === 'running'
-                          ? 'border border-emerald-400/40 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
-                          : drive?.ignition === 'crank'
-                            ? 'bg-amber-400 text-slate-950'
-                            : drive?.ignition === 'stalled'
-                              ? 'bg-rose-600 text-white hover:bg-rose-500'
-                              : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                  <div className="flex items-center gap-0.5 sm:gap-1 rounded-md border border-white/15 bg-white/8 px-1.5 sm:px-2 py-0.5">
+                    <span
+                      data-testid="gear-indicator"
+                      className={`text-sm sm:text-lg font-extrabold leading-none ${
+                        drive?.gear === 'R'
+                          ? 'text-rose-400'
+                          : drive?.gear === 'N'
+                            ? 'text-emerald-400'
+                            : 'text-amber-400'
                       }`}
                     >
-                      <KeyRound className="h-3 w-3 shrink-0" />
-                      <span className="whitespace-nowrap">
-                        {drive?.ignition === 'running'
-                          ? 'ВКЛ'
-                          : drive?.ignition === 'crank'
-                            ? 'Старт'
-                            : drive?.ignition === 'stalled'
-                              ? 'Заглох'
-                              : 'Старт'}
+                      {drive?.gear ?? 'N'}
+                    </span>
+                    {drive?.shiftHint === 'UP' && (
+                      <span className="text-xs font-extrabold text-emerald-400" title="Переключитесь выше">
+                        ↑
                       </span>
-                    </button>
-
-                    {phys?.handbrake && (
-                      <span className="rounded bg-rose-600/90 px-1.5 py-0.5 text-[10px] font-bold uppercase text-white">
-                        P
+                    )}
+                    {drive?.shiftHint === 'DOWN' && (
+                      <span className="text-xs font-extrabold text-amber-300" title="Понизьте передачу">
+                        ↓
                       </span>
                     )}
                   </div>
 
-                  {/* Tachometer bar + RPM */}
-                  <div className="mt-1 sm:mt-1.5 flex items-center gap-1.5 sm:gap-2">
-                    <div className="h-1.5 w-20 sm:w-36 overflow-hidden rounded-full bg-white/15">
-                      <div
-                        className={`h-full transition-[width] duration-75 ${
-                          redline
-                            ? 'bg-rose-500'
-                            : highRpm
-                              ? 'bg-amber-400'
-                              : 'bg-emerald-400'
-                        }`}
-                        style={{width: `${rpmPct}%`}}
-                      />
-                    </div>
-                    <span
-                      data-testid="rpm-readout"
-                      className="min-w-[42px] sm:min-w-[54px] text-right text-[9px] sm:text-[11px] font-semibold text-slate-200"
-                    >
-                      {Math.round(drive?.rpm ?? 0)} об
-                    </span>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-1.5 sm:flex">
-                <button
-                  type="button"
-                  aria-label="Отладка физики"
-                  aria-expanded={debugOpen}
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    setDebugOpen((v) => !v);
-                  }}
-                  className={`flex h-9 w-9 sm:h-10 sm:w-auto items-center justify-center gap-1.5 rounded-lg border px-2 sm:px-2.5 text-xs font-semibold cursor-pointer ${
-                    debugOpen
-                      ? 'border-amber-400/60 bg-amber-500 text-slate-950'
-                      : 'border-white/15 bg-[#0f1621]/85 text-slate-100 hover:bg-[#1a2434]'
-                  }`}
-                  style={{pointerEvents: 'auto'}}
-                >
-                  <Activity className="h-4 w-4" />
-                  {!isPhone && <span className="hidden sm:inline">Телеметрия</span>}
-                </button>
-
-                {controlMode === 'touch' && (
                   <button
                     type="button"
-                    aria-label={touchControlsVisible ? 'Скрыть управление' : 'Показать управление'}
-                    aria-pressed={!touchControlsVisible}
+                    data-testid="ignition-btn"
                     tabIndex={-1}
                     onClick={(e) => {
                       e.currentTarget.blur();
-                      handleToggleTouchPanel();
+                      engineRef.current?.triggerIgnitionAction();
                     }}
-                    className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-lg border border-white/15 bg-[#0f1621]/85 text-white hover:bg-[#1a2434] cursor-pointer"
-                    style={{pointerEvents: 'auto'}}
+                    className={`inline-flex items-center gap-1 rounded-md px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-bold uppercase cursor-pointer ${
+                      drive?.ignition === 'running'
+                        ? 'border border-emerald-400/40 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                        : drive?.ignition === 'crank'
+                          ? 'bg-amber-400 text-slate-950'
+                          : drive?.ignition === 'stalled'
+                            ? 'bg-rose-600 text-white hover:bg-rose-500'
+                            : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                    }`}
                   >
-                    {touchControlsVisible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    <KeyRound className="h-3 w-3 shrink-0" />
+                    <span className="whitespace-nowrap">
+                      {drive?.ignition === 'running'
+                        ? 'ВКЛ'
+                        : drive?.ignition === 'crank'
+                          ? 'Старт'
+                          : drive?.ignition === 'stalled'
+                            ? 'Заглох'
+                            : 'Старт'}
+                    </span>
                   </button>
-                )}
 
-                <button
-                  type="button"
-                  aria-label="Управление"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    openSettings();
-                  }}
-                  className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-lg border border-white/15 bg-[#0f1621]/85 text-white hover:bg-[#1a2434] cursor-pointer"
-                  style={{pointerEvents: 'auto'}}
-                >
-                  <Settings className="h-4 w-4" />
-                </button>
+                  {phys?.handbrake && (
+                    <span className="rounded bg-rose-600/90 px-1 sm:px-1.5 py-0.5 text-[10px] font-bold uppercase text-white">
+                      P
+                    </span>
+                  )}
+                </div>
 
-                <button
-                  type="button"
-                  aria-label="Пауза"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    handleTogglePause();
-                  }}
-                  className="flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center rounded-lg border border-white/15 bg-[#0f1621]/85 text-white hover:bg-[#1a2434] cursor-pointer"
-                  style={{pointerEvents: 'auto'}}
-                >
-                  <Pause className="h-4 w-4" />
-                </button>
+                {/* Tachometer bar + RPM */}
+                <div className="mt-1 sm:mt-1.5 flex items-center gap-1.5 sm:gap-2">
+                  <div className="h-1.5 w-20 sm:w-36 overflow-hidden rounded-full bg-white/15">
+                    <div
+                      className={`h-full transition-[width] duration-75 ${
+                        redline
+                          ? 'bg-rose-500'
+                          : highRpm
+                            ? 'bg-amber-400'
+                            : 'bg-emerald-400'
+                      }`}
+                      style={{width: `${rpmPct}%`}}
+                    />
+                  </div>
+                  <span
+                    data-testid="rpm-readout"
+                    className="min-w-[42px] sm:min-w-[54px] text-right text-[9px] sm:text-[11px] font-semibold text-slate-200"
+                  >
+                    {Math.round(drive?.rpm ?? 0)} об
+                  </span>
                 </div>
               </div>
 
-              {drive?.gearError && (
+              {drive?.gearError && !touchControlsVisible && (
                 <div
                   data-testid="gear-error-banner"
-                  className="rounded-lg border border-rose-400/50 bg-rose-950/90 px-3 py-1.5 text-xs font-semibold text-rose-100 shadow-lg"
+                  className="rounded-lg border border-rose-400/50 bg-rose-950/90 px-2.5 py-1 text-[11px] sm:text-xs font-semibold text-rose-100 shadow-lg"
                 >
                   {drive.gearError}
                 </div>
@@ -782,7 +922,7 @@ export default function App() {
               {/* Toggleable Physics & Drivetrain Debug Panel */}
               {debugOpen && phys && (
                 <div
-                  className="max-h-[75vh] w-72 sm:w-80 overflow-y-auto rounded-xl border border-white/15 bg-[#0f1621]/92 p-3 text-[11px] text-slate-200 tabular-nums shadow-2xl"
+                  className="max-h-[calc(100dvh-84px)] w-[min(320px,calc(100vw-20px))] overflow-y-auto rounded-xl border border-white/15 bg-[#0f1621]/92 p-3 text-[11px] text-slate-200 tabular-nums shadow-2xl"
                   style={{pointerEvents: 'auto'}}
                 >
                   <div className="flex items-center justify-between border-b border-white/10 pb-1.5">
@@ -956,179 +1096,8 @@ export default function App() {
             </div>
           </div>
 
-          {touchControlsVisible && (
-            <div className="flex flex-col items-center gap-1">
-              <button
-                type="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.currentTarget.blur();
-                  setDockOpen((v) => !v);
-                }}
-                aria-expanded={dockOpen}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0f1621]/85 px-2.5 py-1 text-[10px] font-medium text-slate-200 hover:text-white cursor-pointer"
-                style={{pointerEvents: 'auto'}}
-              >
-                {dockOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                <span>Камера / Графика</span>
-              </button>
-              {dockOpen && (
-                <div
-                  className="flex max-w-[94vw] flex-wrap items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#0f1621]/92 px-3 py-2 shadow-xl"
-                  style={{pointerEvents: 'auto'}}
-                >
-                  <div className="flex flex-wrap items-center gap-1">
-                    <Camera className="mr-1 h-3.5 w-3.5 text-amber-400" />
-                    {CAMERA_OPTIONS.map((cam) => (
-                      <button
-                        key={cam.id}
-                        type="button"
-                        tabIndex={-1}
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          handleSelectCamera(cam.id);
-                        }}
-                        className={`rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${
-                          cameraPreset === cam.id
-                            ? 'bg-amber-500 text-slate-950'
-                            : 'bg-white/8 text-slate-200 hover:bg-white/15'
-                        }`}
-                      >
-                        {cam.label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Качество графики">
-                    <SlidersHorizontal className="mr-1 h-3.5 w-3.5 text-amber-400" />
-                    {PRESET_ORDER.map((id) => (
-                      <button
-                        key={id}
-                        type="button"
-                        tabIndex={-1}
-                        data-preset-btn={id}
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          handleSelectPreset(id);
-                        }}
-                        className={`rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${
-                          selectedPreset === id
-                            ? 'bg-amber-500 text-slate-950'
-                            : 'bg-white/8 text-slate-200 hover:bg-white/15'
-                        }`}
-                      >
-                        {QUALITY_PRESETS[id].label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      onClick={(e) => {
-                        e.currentTarget.blur();
-                        handleSelectSteerMode(touchSteerMode === 'wheel' ? 'buttons' : 'wheel');
-                      }}
-                      className="rounded-md bg-white/10 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/20 cursor-pointer"
-                    >
-                      Руль: {touchSteerMode === 'wheel' ? 'Колесо' : 'Кнопки'}
-                    </button>
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      onClick={(e) => {
-                        e.currentTarget.blur();
-                        handleToggleHaptics();
-                      }}
-                      className={`rounded-md px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
-                        hapticsEnabled
-                          ? 'bg-emerald-500/25 text-emerald-200'
-                          : 'bg-white/10 text-slate-300'
-                      }`}
-                    >
-                      Вибро: {hapticsEnabled ? 'Вкл' : 'Выкл'}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
           </div>
 
-          {/* Bottom perimeter: collapsible camera/preset dock on non-touch desktop */}
-          {!touchControlsVisible && (
-            <div className="flex flex-col items-center">
-              <div className="mb-1 flex items-center gap-2">
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onClick={(e) => {
-                    e.currentTarget.blur();
-                    setDockOpen((v) => !v);
-                  }}
-                  aria-expanded={dockOpen}
-                  className="inline-flex items-center gap-1.5 rounded-t-lg border border-b-0 border-white/15 bg-[#0f1621]/90 px-3 py-1 text-[11px] font-medium text-slate-200 hover:text-white cursor-pointer"
-                  style={{pointerEvents: 'auto'}}
-                >
-                  {dockOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
-                  <span>{dockOpen ? 'Скрыть панель' : 'Камера и графика'}</span>
-                </button>
-              </div>
-
-              {dockOpen && (
-                <div
-                  className="flex max-w-[94vw] flex-wrap items-center justify-center gap-2 rounded-xl border border-white/15 bg-[#0f1621]/92 px-3 py-2 shadow-xl"
-                  style={{pointerEvents: 'auto'}}
-                >
-                  <div className="flex flex-wrap items-center gap-1">
-                    <Camera className="mr-1 h-3.5 w-3.5 text-amber-400" />
-                    {CAMERA_OPTIONS.map((cam) => (
-                      <button
-                        key={cam.id}
-                        type="button"
-                        tabIndex={-1}
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          handleSelectCamera(cam.id);
-                        }}
-                        className={`rounded-md px-2.5 py-1.5 text-[11px] sm:text-xs font-medium cursor-pointer ${
-                          cameraPreset === cam.id
-                            ? 'bg-amber-500 text-slate-950'
-                            : 'bg-white/8 text-slate-200 hover:bg-white/15'
-                        }`}
-                      >
-                        {cam.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="h-5 w-px bg-white/15 hidden sm:block" />
-
-                  <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Качество графики">
-                    <SlidersHorizontal className="mr-1 h-3.5 w-3.5 text-amber-400" />
-                    {PRESET_ORDER.map((id) => (
-                      <button
-                        key={id}
-                        type="button"
-                        tabIndex={-1}
-                        data-preset-btn={id}
-                        onClick={(e) => {
-                          e.currentTarget.blur();
-                          handleSelectPreset(id);
-                        }}
-                        className={`rounded-md px-2 py-1.5 text-[11px] sm:text-xs font-medium cursor-pointer ${
-                          selectedPreset === id
-                            ? 'bg-amber-500 text-slate-950'
-                            : 'bg-white/8 text-slate-200 hover:bg-white/15'
-                        }`}
-                      >
-                        {QUALITY_PRESETS[id].label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
         </div>
       )}
 
@@ -1151,13 +1120,17 @@ export default function App() {
       {/* Pause modal */}
       {gameState === 'paused' && !settingsOpen && (
         <div
-          className="fixed inset-0 z-30 flex items-center justify-center bg-black/70 p-6"
-          style={{pointerEvents: 'auto'}}
+          className="fixed inset-0 z-30 flex items-center justify-center bg-black/70 p-3 sm:p-6"
+          style={{
+            pointerEvents: 'auto',
+            paddingTop: 'max(12px, env(safe-area-inset-top))',
+            paddingBottom: 'max(12px, env(safe-area-inset-bottom))',
+          }}
         >
-          <div className="w-full max-w-sm rounded-xl border border-white/15 bg-[#121923] p-6 shadow-2xl">
+          <div className="pause-card max-h-[90dvh] w-full max-w-sm overflow-y-auto rounded-xl border border-white/15 bg-[#121923] p-5 sm:p-6 shadow-2xl">
             <div className="text-xs uppercase tracking-[0.18em] text-amber-400">Пауза</div>
-            <h2 className="mt-1 text-xl font-bold text-white">Lada Priora · Этап 4</h2>
-            <div className="mt-4 grid grid-cols-2 gap-2 text-xs">
+            <h2 className="pause-heading mt-1 text-xl font-bold text-white">Lada Priora</h2>
+            <div className="pause-meta mt-4 grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-lg bg-white/5 p-2.5">
                 <div className="text-slate-400">Графика (фикс.)</div>
                 <div className="mt-0.5 font-semibold text-white">
@@ -1176,7 +1149,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="mt-3 flex flex-col gap-2 text-xs">
+            <div className="pause-toggles mt-3 flex flex-col gap-2 text-xs">
               <div className="flex items-center justify-between rounded-lg bg-white/5 px-3 py-2">
                 <span className="text-slate-300">Сенсорная панель</span>
                 <button
@@ -1220,7 +1193,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="mt-5 flex flex-col gap-2">
+            <div className="pause-actions mt-5 flex flex-col gap-2">
               <button
                 type="button"
                 onClick={handleTogglePause}
@@ -1228,34 +1201,36 @@ export default function App() {
               >
                 Продолжить
               </button>
-              <button
-                type="button"
-                onClick={openSettings}
-                className="w-full rounded-lg border border-white/15 bg-white/5 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
-              >
-                Управление
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  engineRef.current?.resetCar(0);
-                  handleTogglePause();
-                }}
-                className="w-full rounded-lg border border-white/15 bg-white/5 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
-              >
-                Сбросить машину на дорогу
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCameraPreset('orbit34');
-                  engineRef.current?.setCameraPreset('orbit34');
-                  setGameState('title');
-                }}
-                className="w-full rounded-lg border border-white/15 bg-white/5 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
-              >
-                В главное меню
-              </button>
+              <div className="pause-sub-actions flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={openSettings}
+                  className="w-full rounded-lg border border-white/15 bg-white/5 py-2 text-sm font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
+                >
+                  Управление
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    engineRef.current?.resetCar(0);
+                    handleTogglePause();
+                  }}
+                  className="w-full rounded-lg border border-white/15 bg-white/5 py-2 text-sm font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
+                >
+                  Сбросить машину
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCameraPreset('orbit34');
+                    engineRef.current?.setCameraPreset('orbit34');
+                    setGameState('title');
+                  }}
+                  className="w-full rounded-lg border border-white/15 bg-white/5 py-2 text-sm font-medium text-slate-200 hover:bg-white/10 cursor-pointer"
+                >
+                  В меню
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1271,7 +1246,7 @@ export default function App() {
             role="dialog"
             aria-modal="true"
             aria-label="Управление"
-            className="flex max-h-[90dvh] w-full max-w-lg flex-col rounded-t-2xl sm:rounded-2xl border border-white/15 bg-[#0f1621]/95 text-xs text-slate-200 shadow-2xl backdrop-blur"
+            className="flex max-h-[90dvh] w-full max-w-lg flex-col rounded-t-2xl sm:rounded-2xl border border-white/15 bg-[#0f1621]/95 text-xs text-slate-200 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
               <h2 className="text-base font-bold text-white">Управление</h2>
@@ -1316,7 +1291,7 @@ export default function App() {
                     <li>Руль: крутите пальцем или нажимайте кнопки поворота.</li>
                     <li>Педали: сцепление, газ и тормоз на экране.</li>
                     <li>КПП: выжмите сцепление и выберите передачу.</li>
-                    <li>Значок глаза вверху скрывает и возвращает панель.</li>
+                    <li>Панель скрывается кнопкой ниже.</li>
                   </ul>
                   <div className="mt-3 grid grid-cols-2 gap-2">
                     <button
@@ -1352,28 +1327,76 @@ export default function App() {
                     ))}
                   </dl>
                   <p className="mt-2 text-slate-400">
-                    Чтобы включить передачу, удерживайте сцепление.{' '}
-                    {canMouseLook
-                      ? 'Мышь: свободный обзор.'
-                      : 'Свободный обзор мышью пока не подключён в игровом движке.'}
+                    Чтобы включить передачу, удерживайте сцепление. Мышь или свайп: свободный обзор,
+                    колесо/сброс — возврат за бампер.
                   </p>
                 </section>
               )}
 
               <section>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <h3 className="font-semibold text-white">Чувствительность руля</h3>
+                  <span className="tabular-nums font-bold text-amber-400">
+                    {steerSensitivity.toFixed(2)}×
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={2.0}
+                  step={0.05}
+                  aria-label="Чувствительность руля"
+                  value={steerSensitivity}
+                  onChange={(e) => handleChangeSteerSensitivity(parseFloat(e.target.value))}
+                  className="w-full accent-amber-400 cursor-pointer"
+                />
+                <div className="mt-1 flex justify-between text-[10px] text-slate-400">
+                  <span>Плавно (0.5×)</span>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeSteerSensitivity(1.0)}
+                    className="text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    Сброс 1.0×
+                  </button>
+                  <span>Остро (2.0×)</span>
+                </div>
+              </section>
+
+              <section>
+                <h3 className="mb-2 font-semibold text-white">Качество графики</h3>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-1">
+                  {PRESET_ORDER.map((presetId) => {
+                    const active = selectedPreset === presetId;
+                    return (
+                      <button
+                        key={presetId}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => handleSelectPreset(presetId)}
+                        className={`min-h-10 rounded-lg font-medium cursor-pointer ${
+                          active ? 'bg-amber-500 text-slate-950' : 'bg-white/10 hover:bg-white/20'
+                        }`}
+                      >
+                        {QUALITY_PRESETS[presetId].label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section>
                 <h3 className="mb-2 font-semibold text-white">Камера</h3>
-                <div className="grid grid-cols-4 gap-1">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-1">
                   {CHASE_DISTANCES.map(({id, label}) => {
-                    const active =
-                      cameraPreset === 'chase' && (canSetDistance ? chaseDistance === id : id === 'medium');
+                    const active = cameraPreset === 'chase' && chaseDistance === id;
                     return (
                       <button
                         key={id}
                         type="button"
                         aria-pressed={active}
-                        disabled={id !== 'medium' && !canSetDistance}
                         onClick={() => handleSelectChaseDistance(id)}
-                        className={`min-h-11 rounded-lg font-medium cursor-pointer disabled:cursor-not-allowed disabled:opacity-40 ${
+                        className={`min-h-11 rounded-lg font-medium cursor-pointer ${
                           active ? 'bg-amber-500 text-slate-950' : 'bg-white/10 hover:bg-white/20'
                         }`}
                       >
@@ -1394,16 +1417,232 @@ export default function App() {
                     Салон
                   </button>
                 </div>
-                {!canSetDistance && (
-                  <p className="mt-1.5 text-slate-400">
-                    Близкая и дальняя камеры пока не подключены в игровом движке.
-                  </p>
-                )}
+                <button
+                  type="button"
+                  onClick={openLiveCameraEditor}
+                  className="mt-2.5 flex w-full min-h-11 items-center justify-center rounded-lg border border-amber-400/50 bg-amber-500/15 px-3 text-xs font-semibold text-amber-300 hover:bg-amber-500/25 cursor-pointer"
+                >
+                  Настроить камеру на экране
+                </button>
                 {gameState === 'title' && (
                   <p className="mt-1.5 text-slate-400">При старте включается камера следования.</p>
                 )}
               </section>
+
+              <section>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <h3 className="font-semibold text-white">Камера в салоне</h3>
+                  <span className="tabular-nums font-bold text-amber-400">
+                    {interiorCamOffset === 0
+                      ? 'По центру'
+                      : `${interiorCamOffset > 0 ? '+' : ''}${Math.round(interiorCamOffset * 100)} см`}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-0.22}
+                  max={0.22}
+                  step={0.02}
+                  aria-label="Камера в салоне"
+                  value={interiorCamOffset}
+                  onChange={(e) => handleChangeInteriorCamOffset(parseFloat(e.target.value))}
+                  className="w-full accent-amber-400 cursor-pointer"
+                />
+                <div className="mt-1 flex justify-between text-[10px] text-slate-400">
+                  <span>Дальше</span>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeInteriorCamOffset(0)}
+                    className="text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    Сброс
+                  </button>
+                  <span>Ближе</span>
+                </div>
+              </section>
+
+              <section>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <h3 className="font-semibold text-white">Дальность прорисовки</h3>
+                  <span className="tabular-nums font-bold text-amber-400">{drawDistance} м</span>
+                </div>
+                <input
+                  type="range"
+                  min={300}
+                  max={1400}
+                  step={50}
+                  aria-label="Дальность прорисовки"
+                  value={drawDistance}
+                  onChange={(e) => handleChangeDrawDistance(parseFloat(e.target.value))}
+                  className="w-full accent-amber-400 cursor-pointer"
+                />
+                <div className="mt-1 flex justify-between text-[10px] text-slate-400">
+                  <span>300 м</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleChangeDrawDistance(QUALITY_PRESETS[selectedPreset].drawDistance)
+                    }
+                    className="text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    По пресету ({QUALITY_PRESETS[selectedPreset].drawDistance} м)
+                  </button>
+                  <span>1400 м</span>
+                </div>
+              </section>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Живая настройка высоты и дальности камеры прямо поверх экрана игры */}
+      {cameraEditorOpen && !settingsOpen && !errorMsg && (
+        <div
+          className="fixed inset-x-0 bottom-0 z-50 flex justify-center p-2 sm:p-4 pointer-events-none"
+          style={{paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom))'}}
+        >
+          <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-white/15 bg-[#0a0f18]/80 px-4 py-3 text-xs text-slate-100 backdrop-blur-md shadow-2xl">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleSelectCamera('chase')}
+                  className={`rounded-lg px-3 py-1.5 font-semibold cursor-pointer ${
+                    cameraPreset === 'chase'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                  }`}
+                >
+                  3-е лицо
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectCamera('interior')}
+                  className={`rounded-lg px-3 py-1.5 font-semibold cursor-pointer ${
+                    cameraPreset === 'interior'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                  }`}
+                >
+                  Салон
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (cameraPreset === 'interior') {
+                      handleChangeInteriorCamOffset(0);
+                      handleChangeInteriorCamHeight(0);
+                    } else {
+                      handleChangeChaseOffsets(0, 0);
+                    }
+                  }}
+                  className="rounded-lg bg-white/10 px-2.5 py-1.5 text-slate-200 hover:bg-white/20 cursor-pointer"
+                >
+                  Сброс
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCameraEditorOpen(false)}
+                  className="rounded-lg bg-amber-500 px-3.5 py-1.5 font-bold text-slate-950 hover:bg-amber-400 cursor-pointer"
+                >
+                  Готово
+                </button>
+              </div>
+            </div>
+
+            {cameraPreset === 'interior' ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[11px]">
+                    <span className="text-slate-300">Высота</span>
+                    <span className="tabular-nums font-bold text-amber-400">
+                      {interiorCamHeight === 0
+                        ? '0 см'
+                        : `${interiorCamHeight > 0 ? '+' : ''}${Math.round(interiorCamHeight * 100)} см`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-0.14}
+                    max={0.16}
+                    step={0.02}
+                    aria-label="Высота камеры в салоне"
+                    value={interiorCamHeight}
+                    onChange={(e) => handleChangeInteriorCamHeight(parseFloat(e.target.value))}
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                </label>
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[11px]">
+                    <span className="text-slate-300">Дальность</span>
+                    <span className="tabular-nums font-bold text-amber-400">
+                      {interiorCamOffset === 0
+                        ? '0 см'
+                        : `${interiorCamOffset > 0 ? '+' : ''}${Math.round(interiorCamOffset * 100)} см`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-0.22}
+                    max={0.22}
+                    step={0.02}
+                    aria-label="Дальность камеры в салоне"
+                    value={interiorCamOffset}
+                    onChange={(e) => handleChangeInteriorCamOffset(parseFloat(e.target.value))}
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                </label>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[11px]">
+                    <span className="text-slate-300">Высота</span>
+                    <span className="tabular-nums font-bold text-amber-400">
+                      {chaseHeightOffset === 0
+                        ? 'Стандарт'
+                        : `${chaseHeightOffset > 0 ? '+' : ''}${chaseHeightOffset.toFixed(2)} м`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-0.7}
+                    max={1.8}
+                    step={0.05}
+                    aria-label="Высота камеры от 3 лица"
+                    value={chaseHeightOffset}
+                    onChange={(e) =>
+                      handleChangeChaseOffsets(chaseDistOffset, parseFloat(e.target.value))
+                    }
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                </label>
+                <label className="block">
+                  <div className="mb-1 flex justify-between text-[11px]">
+                    <span className="text-slate-300">Дальность</span>
+                    <span className="tabular-nums font-bold text-amber-400">
+                      {chaseDistOffset === 0
+                        ? 'Стандарт'
+                        : `${chaseDistOffset > 0 ? '+' : ''}${chaseDistOffset.toFixed(2)} м`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-1.5}
+                    max={3.0}
+                    step={0.05}
+                    aria-label="Дальность камеры от 3 лица"
+                    value={chaseDistOffset}
+                    onChange={(e) =>
+                      handleChangeChaseOffsets(parseFloat(e.target.value), chaseHeightOffset)
+                    }
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                </label>
+              </div>
+            )}
           </div>
         </div>
       )}

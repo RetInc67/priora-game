@@ -28,6 +28,11 @@ export interface GamepadButtonTracker {
 export interface TouchInputState {
   steerActive: boolean;
   steerValue: number; // -1..+1 (+1 left, -1 right)
+  /**
+   * Фактический угол передних колёс, нормированный в -1..+1 (+1 left). Пишет игровой цикл, читает виджет руля,
+   * чтобы руль на экране показывал то, что реально делают колёса, а не сырой ввод пальца.
+   */
+  steerVisual?: number;
   throttle: number; // 0..1
   brake: number; // 0..1
   /** Sticky clutch pedal (0 = released, 1 = fully pressed) stays where set until changed or released */
@@ -123,6 +128,7 @@ export function createTouchInputState(): TouchInputState {
   return {
     steerActive: false,
     steerValue: 0,
+    steerVisual: 0,
     throttle: 0,
     brake: 0,
     clutchSticky: 0,

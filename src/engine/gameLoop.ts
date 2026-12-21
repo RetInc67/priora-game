@@ -7,17 +7,16 @@ import {
   type DeviceProfile,
   type QualityPresetId,
 } from '../config/qualityPresets';
-import {buildWorld, extractCitySector, type CityData, type WorldModel} from '../world/model';
-import {configureTerrain, setHeightfield, type HeightfieldData} from '../world/terrain';
-import {createWorldSurfaceIndex, type WorldSurfaceIndex} from '../world/surface';
+import {type WorldModel} from '../world/model';
+import {type WorldSurfaceIndex} from '../world/surface';
 import {loadPrioraModel, type PrioraVehicleAsset} from '../render/prioraLoader';
 import {
-  buildCityTestSectorVisual,
+  loadGlbCityVisual,
   createContactShadowDisc,
-  findSpawnPose,
-  type CitySectorVisual,
+  type GlbCityVisual,
   type SpawnPose,
 } from '../render/cityTestScene';
+import {PrioraAudioEngine} from '../audio/prioraAudio';
 import {
   createCarChassisState,
   type CarChassisState,
@@ -42,6 +41,7 @@ import {
 import {triggerHaptic} from '../input/haptics';
 
 export type CameraPresetId = 'chase' | 'interior' | 'orbit34' | 'front' | 'side' | 'rear';
+export type ChaseDistance = 'near' | 'medium' | 'far';
 
 export interface EngineTelemetry {
   fps: number;
@@ -65,6 +65,8 @@ export interface EngineCallbacks {
   onReady: (spawn: SpawnPose) => void;
   onTelemetry: (stats: EngineTelemetry) => void;
   onCameraChange?: (cam: CameraPresetId) => void;
+  onChaseDistanceChange?: (distance: ChaseDistance) => void;
+  onHeadlightsChange?: (on: boolean) => void;
   onPauseRequest?: () => void;
   onError: (msg: string) => void;
 }
@@ -72,8 +74,18 @@ export interface EngineCallbacks {
 export interface GameEngineHandle {
   setPreset: (preset: QualityPresetId) => void;
   setCameraPreset: (camPreset: CameraPresetId) => void;
+  setChaseDistance: (distance: ChaseDistance) => void;
+  setInteriorCamOffset: (offsetM: number) => void;
+  setInteriorCamHeightOffset: (offsetM: number) => void;
+  setChaseCamOffsets: (distanceOffsetM: number, heightOffsetM: number) => void;
+  setDrawDistance: (meters: number) => void;
+  setHeadlights: (on: boolean) => void;
+  setMouseLook: (enabled: boolean) => void;
+  setMuted: (muted: boolean) => void;
+  unlockAudio: () => void;
   setPaused: (paused: boolean) => void;
   setHapticsEnabled: (enabled: boolean) => void;
+  setSteerSensitivity: (sensitivity: number) => void;
   setThrottleOverride: (throttle: number | null) => void;
   setClutchOverride: (clutch: number | null) => void;
   requestGear: (gear: GearId) => void;
@@ -84,6 +96,7 @@ export interface GameEngineHandle {
 
 const DRIVING_CAMERA_CYCLE: CameraPresetId[] = ['chase', 'interior', 'orbit34'];
 const SHIFT_SEQUENCE: readonly GearId[] = ['R', 'N', '1', '2', '3', '4', '5'];
+const CHASE_DISTANCE_IDS: readonly ChaseDistance[] = ['near', 'medium', 'far'];
 
 // ---- Third-person camera tuning ----
 const CHASE_VIEWS = [
@@ -92,8 +105,8 @@ const CHASE_VIEWS = [
   {distance: 7.6, height: 3.05}, // far
 ] as const;
 const CAM = {
-  pivotHeight: 1.06,
-  lookAhead: 2.8,
+  pivotHeight: 1.04,
+  lookAhead: 0, // centered squarely on the car body (not shifted forward onto the hood)
   returnDelaySec: 1.8,
   dragSensitivity: 0.0052, // rad per CSS pixel
   minElevation: -0.04,
@@ -101,12 +114,12 @@ const CAM = {
   cabinMaxPitchUp: 0.65,
   cabinMaxPitchDown: 0.6,
   fovBase: 60,
-  fovMaxChase: 75,
+  fovMaxChase: 68,
   fovMaxCabin: 70,
   fovFullSpeedKmh: 140,
-  shakeStartKmh: 80,
-  shakeFullKmh: 160,
-  shakeAmplitudeM: 0.016,
+  shakeStartKmh: 90,
+  shakeFullKmh: 170,
+  shakeAmplitudeM: 0.008,
   collisionPadM: 0.3,
   probeHalfWidthM: 0.28,
   colliderCellM: 24,
@@ -115,6 +128,14 @@ const CAM = {
 const wrapAngle = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 /** Frame-rate independent lerp factor. */
 const damp = (rate: number, dt: number) => 1 - Math.exp(-rate * dt);
+
+/** Жёсткость/демпфирование инерционной пружины камеры (ζ = c / (2·√k) ≈ 0.98). */
+const SURGE_STIFFNESS = 68;
+const SURGE_DAMPING = 16.2;
+/** 1:1 синхронизация с реальным максимальным углом поворота передних колёс из PRIORA_PHYSICS. */
+const STEER_VISUAL_FULL_LOCK_RAD = PRIORA_PHYSICS.steering.maxWheelSteerRad;
+/** Доля крена/дифферента кузова, которую «видит» голова водителя в салоне (0 = горизонт заморожен, 1 = жёстко с кузовом). */
+const CABIN_HORIZON_FOLLOW = 0.35;
 
 export async function mountGameEngine(
   container: HTMLElement,
@@ -128,6 +149,14 @@ export async function mountGameEngine(
   let frameId = 0;
   let paused = false;
   let hapticsEnabled = true;
+  let steerSensitivity = 1.0;
+  let interiorCamOffsetM = 0.0;
+  let interiorHeightOffsetM = 0.0;
+  let chaseDistanceOffsetM = 0.0;
+  let chaseHeightOffsetM = 0.0;
+  let headlightsOn = false;
+  let drawDistanceM = QUALITY_PRESETS[initialPreset].drawDistance;
+  let lastCullTick = 0;
 
   const isSoftwareGl = device.isSoftwareGl;
   let activePresetId: QualityPresetId = initialPreset;
@@ -140,9 +169,9 @@ export async function mountGameEngine(
   });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.1;
+  renderer.toneMappingExposure = 0.86;
   renderer.shadowMap.enabled = !isSoftwareGl && QUALITY_PRESETS[activePresetId].shadows;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
   container.innerHTML = '';
   container.appendChild(renderer.domElement);
   renderer.domElement.style.display = 'block';
@@ -150,19 +179,23 @@ export async function mountGameEngine(
   renderer.domElement.style.height = '100%';
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x9ec0e6);
-  scene.fog = new THREE.FogExp2(0x9ec0e6, 0.0014);
+  const skyHorizonHex = 0xb2cae4;
+  scene.background = new THREE.Color(skyHorizonHex);
+  const linearFog = new THREE.Fog(skyHorizonHex, drawDistanceM * 0.42, drawDistanceM);
+  scene.fog = linearFog;
 
   const pmrem = new THREE.PMREMGenerator(renderer);
   const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
   scene.environment = envTex;
   pmrem.dispose();
+  // Natural daylight environment reflections (prevents washed-out interior/glass)
+  (scene as THREE.Scene & {environmentIntensity?: number}).environmentIntensity = 0.42;
 
   const camera = new THREE.PerspectiveCamera(
     56,
     Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight),
     0.12,
-    QUALITY_PRESETS[activePresetId].drawDistance + 250,
+    drawDistanceM + 180,
   );
 
   // Sky gradient dome (rendered behind all geometry without clipping against camera.far)
@@ -174,8 +207,8 @@ export async function mountGameEngine(
       depthTest: false,
       fog: false,
       uniforms: {
-        topColor: {value: new THREE.Color(0x3b73b8)},
-        bottomColor: {value: new THREE.Color(0xbad5ee)},
+        topColor: {value: new THREE.Color(0x3b6fb0)},
+        bottomColor: {value: new THREE.Color(skyHorizonHex)},
         sunDir: {value: new THREE.Vector3(0.55, 0.62, 0.45).normalize()},
       },
       vertexShader: `varying vec3 vPos; void main() { vPos = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
@@ -183,11 +216,11 @@ export async function mountGameEngine(
         uniform vec3 topColor, bottomColor, sunDir; varying vec3 vPos;
         void main() {
           vec3 d = normalize(vPos);
-          float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
-          vec3 col = mix(bottomColor, topColor, pow(h, 0.78));
+          float h = clamp(d.y, 0.0, 1.0);
+          vec3 col = mix(bottomColor, topColor, pow(h, 0.58));
           float s = max(dot(d, sunDir), 0.0);
           col += vec3(1.0, 0.94, 0.82) * smoothstep(0.9985, 0.9996, s);
-          col += vec3(1.0, 0.90, 0.75) * 0.25 * pow(s, 36.0);
+          col += vec3(1.0, 0.90, 0.75) * 0.22 * pow(s, 36.0);
           gl_FragColor = vec4(col, 1.0);
         }
       `,
@@ -197,27 +230,27 @@ export async function mountGameEngine(
   sky.frustumCulled = false;
   scene.add(sky);
 
-  const ambient = new THREE.AmbientLight(0x6e8098, 0.55);
+  const ambient = new THREE.AmbientLight(0x5c6d82, 0.15);
   scene.add(ambient);
 
-  const hemi = new THREE.HemisphereLight(0x9dc2f0, 0x3f463c, 0.85);
+  const hemi = new THREE.HemisphereLight(0x8db6e6, 0x363d34, 0.48);
   scene.add(hemi);
 
-  const sun = new THREE.DirectionalLight(0xfff1d6, 2.1);
+  const sun = new THREE.DirectionalLight(0xfff2da, 2.05);
   sun.castShadow = !isSoftwareGl && QUALITY_PRESETS[activePresetId].shadows;
   sun.shadow.mapSize.set(
     QUALITY_PRESETS[activePresetId].shadowMapSize,
     QUALITY_PRESETS[activePresetId].shadowMapSize,
   );
   sun.shadow.camera.near = 2;
-  sun.shadow.camera.far = 220;
-  const shadowSpan = 48;
+  sun.shadow.camera.far = 160;
+  const shadowSpan = 36;
   sun.shadow.camera.left = -shadowSpan;
   sun.shadow.camera.right = shadowSpan;
   sun.shadow.camera.top = shadowSpan;
   sun.shadow.camera.bottom = -shadowSpan;
   sun.shadow.bias = -0.0005;
-  sun.shadow.normalBias = 0.02;
+  sun.shadow.normalBias = 0.025;
   scene.add(sun, sun.target);
 
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -237,7 +270,9 @@ export async function mountGameEngine(
     renderer.setPixelRatio(effectiveDpr);
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
-    camera.far = preset.drawDistance + 250;
+    camera.far = drawDistanceM + 180;
+    linearFog.near = drawDistanceM * 0.42;
+    linearFog.far = drawDistanceM;
     camera.updateProjectionMatrix();
   };
   applyRendererSize();
@@ -257,13 +292,14 @@ export async function mountGameEngine(
   let pendingGearRequest: GearId | null = null;
   let autoCrankTimerSec = 0;
 
-  let cityVisual: CitySectorVisual | null = null;
+  let cityVisual: GlbCityVisual | null = null;
   let prioraAsset: PrioraVehicleAsset | null = null;
   let world: WorldModel | null = null;
   let surfaceIndex: WorldSurfaceIndex | null = null;
   let chassis: CarChassisState | null = null;
   let drivetrain: DrivetrainState | null = null;
   let contactShadow: THREE.Mesh | null = null;
+  const audio = new PrioraAudioEngine();
   let vibPhase = 0;
   let vibOffsetY = 0;
   let vibRoll = 0;
@@ -295,7 +331,7 @@ export async function mountGameEngine(
       setIgnitionPower(drivetrain, 'off');
       autoCrankTimerSec = 0;
     } else if (drivetrain.ignition !== 'crank') {
-      autoCrankTimerSec = 0.55;
+      autoCrankTimerSec = 2.0;
     }
   };
 
@@ -308,6 +344,7 @@ export async function mountGameEngine(
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (paused) return;
+    audio.unlock();
     if (isDriveKey(e.code)) {
       keysPressed.add(e.code);
       if (e.code === 'KeyQ') smoothClutchActive = true;
@@ -318,7 +355,7 @@ export async function mountGameEngine(
         setIgnitionPower(drivetrain, 'off');
         autoCrankTimerSec = 0;
       } else {
-        autoCrankTimerSec = 0.55;
+        autoCrankTimerSec = 2.0;
       }
     }
     if (e.code === 'KeyC' && !e.repeat) {
@@ -326,6 +363,11 @@ export async function mountGameEngine(
       const next = DRIVING_CAMERA_CYCLE[(idx + 1) % DRIVING_CAMERA_CYCLE.length];
       setCameraPresetInternal(next);
       callbacks.onCameraChange?.(next);
+    }
+    if (e.code === 'KeyL' && !e.repeat) {
+      headlightsOn = !headlightsOn;
+      prioraAsset?.setHeadlights(headlightsOn);
+      callbacks.onHeadlightsChange?.(headlightsOn);
     }
     if (e.code === 'KeyV' && !e.repeat) cycleCameraView();
     if (!e.repeat) {
@@ -375,14 +417,22 @@ export async function mountGameEngine(
   const _carDelta = new THREE.Vector3();
   const _carQuat = new THREE.Quaternion();
   const _fwd = new THREE.Vector3();
+  const _UP_Y = new THREE.Vector3(0, 1, 0);
+  const _shadowNormal = new THREE.Vector3();
+  const _shadowQuat = new THREE.Quaternion();
+  const _shadowYaw = new THREE.Quaternion();
+  const _SHADOW_FLAT = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
   const _right = new THREE.Vector3();
   const _up = new THREE.Vector3();
+  const _camUp = new THREE.Vector3();
   const _desiredCamPos = new THREE.Vector3();
   const _desiredCamTarget = new THREE.Vector3();
   const _headOffset = new THREE.Vector3();
   const _lookLocal = new THREE.Vector3();
   const _smoothAccelLong = {v: 0};
   const _smoothAccelLat = {v: 0};
+  /** Пружина инерции: + камера отстаёт при разгоне, - догоняет при торможении. */
+  const _surge = {x: 0, v: 0};
   let camTransitioning = false;
   let orbitUserInteracting = false;
 
@@ -441,6 +491,7 @@ export async function mountGameEngine(
   let chaseViewIndex = 1;
   let rigReady = false;
   let rigYaw = 0;
+  let lastStableYaw = 0;
   let rigDistance: number = CHASE_VIEWS[1].distance;
   let rigHeight: number = CHASE_VIEWS[1].height;
   let rigPivotY = 0;
@@ -456,10 +507,94 @@ export async function mountGameEngine(
   let lookPointerId: number | null = null;
   let lookLastX = 0;
   let lookLastY = 0;
+  // Middle mouse button (СКМ) toggles fixed free-look without holding any button
+  let lookLocked = false;
+  let lookPointerLockActive = false;
+  let lockLastValid = false;
+  let lockLastX = 0;
+  let lockLastY = 0;
 
   const resetFreeLook = () => {
     lookYaw = lookPitch = lookYawTarget = lookPitchTarget = 0;
     lookIdleSec = CAM.returnDelaySec;
+  };
+
+  let mouseLookEnabled = true;
+
+  const unlockMouseLook = () => {
+    lookLocked = false;
+    lockLastValid = false;
+    renderer.domElement.style.cursor = '';
+    if (document.pointerLockElement === renderer.domElement && typeof document.exitPointerLock === 'function') {
+      try {
+        document.exitPointerLock();
+      } catch {
+        // ignore
+      }
+    }
+    lookPointerLockActive = false;
+  };
+
+  const lockMouseLook = () => {
+    endLook();
+    lookLocked = true;
+    lockLastValid = false;
+    lookIdleSec = 0;
+    renderer.domElement.style.cursor = 'crosshair';
+    if (typeof renderer.domElement.requestPointerLock === 'function') {
+      try {
+        const res = renderer.domElement.requestPointerLock() as unknown as Promise<void> | undefined;
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {
+            // Pointer Lock denied (e.g. sandboxed iframe): stay in fallback delta mode
+          });
+        }
+      } catch {
+        // Fallback delta mode remains active
+      }
+    }
+  };
+
+  const onPointerLockChange = () => {
+    const isNowLocked = document.pointerLockElement === renderer.domElement;
+    if (lookPointerLockActive && !isNowLocked) {
+      // User pressed Esc (or browser dropped lock) -> exit СКМ look cleanly
+      lookLocked = false;
+      lockLastValid = false;
+      renderer.domElement.style.cursor = '';
+    }
+    lookPointerLockActive = isNowLocked;
+  };
+
+  const onAuxClick = (e: MouseEvent) => {
+    if (e.button === 1) e.preventDefault();
+  };
+
+  const onLockedMouseMove = (e: MouseEvent) => {
+    if (!lookLocked || paused || !mouseLookEnabled) return;
+    if (activeCamPreset !== 'chase' && activeCamPreset !== 'interior') return;
+    let dx = 0;
+    let dy = 0;
+    if (document.pointerLockElement === renderer.domElement) {
+      dx = e.movementX;
+      dy = e.movementY;
+    } else {
+      if (!lockLastValid) {
+        lockLastX = e.clientX;
+        lockLastY = e.clientY;
+        lockLastValid = true;
+        return;
+      }
+      dx = e.clientX - lockLastX;
+      dy = e.clientY - lockLastY;
+      lockLastX = e.clientX;
+      lockLastY = e.clientY;
+    }
+    // Guard against huge synthetic spikes when acquiring/releasing pointer lock
+    if (Math.abs(dx) > 400 || Math.abs(dy) > 400) return;
+    lookYawTarget -= dx * CAM.dragSensitivity;
+    lookPitchTarget += dy * CAM.dragSensitivity;
+    lookIdleSec = 0;
   };
 
   // Pedals and wheel are separate DOM elements, so only pointers that start on the canvas rotate the view
@@ -471,7 +606,20 @@ export async function mountGameEngine(
     }
   };
   const onLookDown = (e: PointerEvent) => {
-    if (paused || lookPointerId !== null || e.button !== 0) return;
+    audio.unlock();
+    if (paused) return;
+    if (e.button === 1) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!mouseLookEnabled) return;
+      if (activeCamPreset !== 'chase' && activeCamPreset !== 'interior') return;
+      if (lookLocked) unlockMouseLook();
+      else lockMouseLook();
+      return;
+    }
+    if (lookLocked) return;
+    if (lookPointerId !== null || e.button !== 0) return;
+    if (e.pointerType === 'mouse' && !mouseLookEnabled) return;
     if (activeCamPreset !== 'chase' && activeCamPreset !== 'interior') return;
     lookPointerId = e.pointerId;
     lookLastX = e.clientX;
@@ -481,7 +629,7 @@ export async function mountGameEngine(
     e.preventDefault();
   };
   const onLookMove = (e: PointerEvent) => {
-    if (e.pointerId !== lookPointerId) return;
+    if (lookLocked || e.pointerId !== lookPointerId) return;
     lookYawTarget -= (e.clientX - lookLastX) * CAM.dragSensitivity;
     lookPitchTarget += (e.clientY - lookLastY) * CAM.dragSensitivity;
     lookLastX = e.clientX;
@@ -491,16 +639,23 @@ export async function mountGameEngine(
   const onLookUp = (e: PointerEvent) => {
     if (e.pointerId === lookPointerId) endLook();
   };
+  const onLookBlur = () => {
+    endLook();
+    if (lookLocked) unlockMouseLook();
+  };
   renderer.domElement.style.touchAction = 'none';
   renderer.domElement.addEventListener('pointerdown', onLookDown);
   renderer.domElement.addEventListener('pointermove', onLookMove);
   renderer.domElement.addEventListener('pointerup', onLookUp);
   renderer.domElement.addEventListener('pointercancel', onLookUp);
   renderer.domElement.addEventListener('lostpointercapture', onLookUp);
-  window.addEventListener('blur', endLook);
+  renderer.domElement.addEventListener('auxclick', onAuxClick);
+  window.addEventListener('mousemove', onLockedMouseMove);
+  document.addEventListener('pointerlockchange', onPointerLockChange);
+  window.addEventListener('blur', onLookBlur);
 
   const stepFreeLook = (dt: number) => {
-    if (lookPointerId !== null) {
+    if (lookLocked || lookPointerId !== null) {
       lookIdleSec = 0;
     } else {
       lookIdleSec += dt;
@@ -541,6 +696,10 @@ export async function mountGameEngine(
     root.updateMatrixWorld(true);
     root.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
+      if (/^(BigCityRoad|BigCityGrass|tile-low|road-|asph|grass|ocean__|Object865|alpha|Object1041|material_34|material_31|CitySeaBackdrop|CityGroundBackdrop|bg\.001|CENTER_ROUTE|dir_light|traffic_|Material__2459)/i.test(obj.name) ||
+          /hav_asphalt|hav_stoneroad|hav_road_park|hav_tiledfloor|hav_grass|hav_ocean|hav_Sky|startLineDay|turnArrows|godrays|castle_bloom|Plane|Material\.002|Two_Lane|local_Lane|Crossing|Asphalt_Middle|Asphalt_Side|Pavement_Side|TrafficLights_White/i.test(obj.name)) {
+        return;
+      }
       if (obj instanceof THREE.InstancedMesh) {
         instancedColliders.push(obj);
         return;
@@ -624,11 +783,19 @@ export async function mountGameEngine(
     return Math.min(free, boomLimit);
   };
 
-  /** Heading of the car, blended towards the real velocity vector (drifts). Never flips in reverse. */
+  /** Heading of the car, blended towards the real velocity vector (drifts). Never flips upside down or in reverse. */
   const computeFollowYaw = () => {
     if (!prioraAsset || !chassis) return rigYaw;
+    _up.set(0, 1, 0).applyQuaternion(prioraAsset.root.quaternion);
+    // During heavy roll/inversion keep the last valid horizontal heading so camera never spins chaotically
+    if (_up.y < 0.35) return lastStableYaw;
+
     _fwd.set(0, 0, 1).applyQuaternion(prioraAsset.root.quaternion);
-    const heading = Math.atan2(_fwd.x, _fwd.z);
+    const flatLen = Math.hypot(_fwd.x, _fwd.z);
+    if (flatLen > 0.25) {
+      lastStableYaw = Math.atan2(_fwd.x, _fwd.z);
+    }
+    const heading = lastStableYaw;
     const vx = chassis.linearVel.x;
     const vz = chassis.linearVel.z;
     const speed = Math.hypot(vx, vz);
@@ -636,7 +803,7 @@ export async function mountGameEngine(
     const slip = wrapAngle(Math.atan2(vx, vz) - heading);
     const absSlip = Math.abs(slip);
     const speedWeight = THREE.MathUtils.smoothstep(speed, 2, 7);
-    const driftWeight = THREE.MathUtils.lerp(0.35, 0.9, THREE.MathUtils.smoothstep(absSlip, 0.12, 0.45));
+    const driftWeight = THREE.MathUtils.lerp(0.35, 0.85, THREE.MathUtils.smoothstep(absSlip, 0.14, 0.48));
     // Fades to zero when the car moves backwards
     const forwardOnly = 1 - THREE.MathUtils.smoothstep(absSlip, 1.75, 2.35);
     return heading + slip * speedWeight * driftWeight * forwardOnly;
@@ -645,9 +812,16 @@ export async function mountGameEngine(
   const speedRatio = () =>
     THREE.MathUtils.smoothstep(Math.abs(chassis?.telemetry.speedKmh ?? 0), 0, CAM.fovFullSpeedKmh);
 
+  const portraitFovBoost = () => {
+    const aspect = camera.aspect || 1;
+    if (aspect >= 1) return 1;
+    return Math.min(1.52, Math.pow(1 / aspect, 0.52));
+  };
+
   const setFov = (target: number, k: number) => {
-    if (Math.abs(camera.fov - target) < 0.01) return;
-    camera.fov += (target - camera.fov) * k;
+    const adjusted = Math.min(92, target * portraitFovBoost());
+    if (Math.abs(camera.fov - adjusted) < 0.01) return;
+    camera.fov += (adjusted - camera.fov) * k;
     camera.updateProjectionMatrix();
   };
 
@@ -677,25 +851,22 @@ export async function mountGameEngine(
     const k = (rate: number) => (snap ? 1 : damp(rate, dt));
     const view = CHASE_VIEWS[chaseViewIndex];
     const car = prioraAsset.root.position;
-    const gLong = _smoothAccelLong.v;
     const ratio = speedRatio();
 
     stepFreeLook(dt);
 
-    rigYaw = wrapAngle(rigYaw + wrapAngle(computeFollowYaw() - rigYaw) * k(5.5));
-    const distanceGoal =
-      view.distance + ratio * 0.9 + THREE.MathUtils.clamp(gLong * 0.52, -0.35, 0.55);
-    const heightGoal =
-      view.height + ratio * 0.14 - THREE.MathUtils.clamp(gLong * 0.08, -0.08, 0.1);
-    rigDistance += (distanceGoal - rigDistance) * k(4);
-    rigHeight += (heightGoal - rigHeight) * k(4);
-    // X/Z stay locked to the car (no growing lag at speed), height is damped to hide bumps
-    rigPivotY += (car.y + CAM.pivotHeight - rigPivotY) * k(12);
+    rigYaw = wrapAngle(rigYaw + wrapAngle(computeFollowYaw() - rigYaw) * k(6.2));
+    const distanceGoal = Math.max(2.6, view.distance + chaseDistanceOffsetM + ratio * 0.45);
+    const heightGoal = Math.max(0.85, view.height + chaseHeightOffsetM + ratio * 0.12);
+    rigDistance += (distanceGoal - rigDistance) * k(4.2);
+    rigHeight += (heightGoal - rigHeight) * k(4.2);
+    // X/Z stay locked to the car (no growing lag at speed), height damped calmly to absorb road bumps
+    rigPivotY += (car.y + CAM.pivotHeight - rigPivotY) * k(7.5);
     _pivot.set(car.x, rigPivotY, car.z);
 
     const rise = rigHeight - CAM.pivotHeight;
     const baseElevation = Math.atan2(rise, rigDistance);
-    const radius = Math.hypot(rise, rigDistance);
+    const radius = Math.hypot(rise, rigDistance) + _surge.x;
     lookPitchTarget = THREE.MathUtils.clamp(
       lookPitchTarget,
       CAM.minElevation - baseElevation,
@@ -710,7 +881,7 @@ export async function mountGameEngine(
     const yaw = rigYaw + lookYaw;
     _lookDir.set(Math.sin(yaw), 0, Math.cos(yaw));
     _camRight.set(-Math.cos(yaw), 0, Math.sin(yaw));
-    const lateral = THREE.MathUtils.clamp(_smoothAccelLat.v * 0.38, -0.42, 0.42);
+    const lateral = THREE.MathUtils.clamp(_smoothAccelLat.v * 0.14, -0.16, 0.16);
     // Look ahead of the car only while the view is roughly behind it
     const ahead = CAM.lookAhead * (1 - Math.min(1, Math.abs(wrapAngle(lookYaw)) / 0.9));
 
@@ -740,7 +911,10 @@ export async function mountGameEngine(
     camera.position.copy(_desiredCamPos);
     controls.target.copy(_desiredCamTarget);
     camera.lookAt(_desiredCamTarget);
-    setFov(CAM.fovBase + (CAM.fovMaxChase - CAM.fovBase) * ratio, k(3));
+    setFov(
+      CAM.fovBase + (CAM.fovMaxChase - CAM.fovBase) * ratio + _surge.x * 4,
+      k(8),
+    );
 
     // Procedural shake, applied after aiming so it never accumulates
     if (!paused) shakeTime += dt;
@@ -764,15 +938,16 @@ export async function mountGameEngine(
     _carPos.copy(prioraAsset.root.position);
     _carQuat.copy(prioraAsset.root.quaternion);
 
-    // Subtle physical head lean responding to acceleration/braking/cornering G + mechanics vibration (0 when off/smooth cruise)
+    // Subtle physical head lean responding to acceleration/braking/cornering G + user forward/back adjustment
     _headOffset
       .copy(prioraAsset.anchors.driverEyeLocal)
       .add(
         _lookLocal.set(
-          THREE.MathUtils.clamp(-_smoothAccelLat.v * 0.028, -0.04, 0.04),
-          THREE.MathUtils.clamp(-Math.abs(_smoothAccelLong.v) * 0.012, -0.02, 0.02) +
-            vibOffsetY * 0.5,
-          THREE.MathUtils.clamp(-_smoothAccelLong.v * 0.025, -0.035, 0.035),
+          THREE.MathUtils.clamp(-_smoothAccelLat.v * 0.02, -0.03, 0.03),
+          interiorHeightOffsetM +
+            THREE.MathUtils.clamp(-Math.abs(_smoothAccelLong.v) * 0.008, -0.015, 0.015) +
+            vibOffsetY * 0.35,
+          interiorCamOffsetM + THREE.MathUtils.clamp(-_surge.x * 0.06, -0.05, 0.05),
         ),
       )
       .applyQuaternion(_carQuat)
@@ -796,6 +971,9 @@ export async function mountGameEngine(
     if (preset === previous && preset === 'interior') return;
 
     endLook();
+    if (preset !== 'chase' && preset !== 'interior' && lookLocked) {
+      unlockMouseLook();
+    }
     resetFreeLook();
     camTransitioning = false;
 
@@ -830,10 +1008,13 @@ export async function mountGameEngine(
     controls.target.copy(_desiredCamTarget);
     // Subtle horizon/roll tilt follow in cabin
     _up.set(0, 1, 0).applyQuaternion(prioraAsset.root.quaternion);
-    camera.up.lerp(_up, snap ? 1 : damp(60, dt)).normalize();
+    // Голова водителя частично компенсирует крен/дифферент: горизонт следует за кузовом, но не «дёргается» с ним.
+    _camUp.set(0, 1, 0).lerp(_up, CABIN_HORIZON_FOLLOW).normalize();
+    camera.up.lerp(_camUp, snap ? 1 : damp(16, dt)).normalize();
     camera.lookAt(_desiredCamTarget);
     camera.rotateOnWorldAxis(_up, lookYaw);
-    camera.rotateX(-lookPitch);
+    // Голова водителя откидывается при разгоне и клюёт при торможении
+    camera.rotateX(-lookPitch + _surge.x * 0.035);
     setFov(
       CAM.fovBase + (CAM.fovMaxCabin - CAM.fovBase) * speedRatio(),
       snap ? 1 : damp(3, dt),
@@ -851,6 +1032,9 @@ export async function mountGameEngine(
     }
     setCameraPresetInternal(next);
     callbacks.onCameraChange?.(next);
+    if (next === 'chase') {
+      callbacks.onChaseDistanceChange?.(CHASE_DISTANCE_IDS[chaseViewIndex]);
+    }
   };
 
   const updateShadowAndContact = () => {
@@ -865,8 +1049,15 @@ export async function mountGameEngine(
     // Align contact shadow yaw with car horizontal heading
     _fwd.set(0, 0, 1).applyQuaternion(prioraAsset.root.quaternion);
     const yaw = Math.atan2(_fwd.x, _fwd.z);
-    contactShadow.rotation.order = 'YXZ';
-    contactShadow.rotation.set(-Math.PI / 2, yaw, 0);
+    // Lie flat on the sampled (physical) surface instead of a horizontal plane, otherwise the
+    // 4.9 m long disc dips under the asphalt on any slope and its ends clip/flicker.
+    _shadowNormal.set(surf.normal.x, surf.normal.y, surf.normal.z).normalize();
+    _shadowQuat.setFromUnitVectors(_UP_Y, _shadowNormal);
+    _shadowYaw.setFromAxisAngle(_UP_Y, yaw);
+    contactShadow.quaternion
+      .copy(_shadowQuat)
+      .multiply(_shadowYaw)
+      .multiply(_SHADOW_FLAT);
 
     // Follow directional sun frustum smoothly around the Priora
     sun.position.set(pos.x + 38, pos.y + 62, pos.z + 24);
@@ -874,53 +1065,48 @@ export async function mountGameEngine(
     sun.target.updateMatrixWorld();
   };
 
-  try {
-    callbacks.onLoadProgress('Загрузка карты Люксембурга и ЦМР...', 0.12);
-    const [cityJson, hfJson] = await Promise.all([
-      fetch('/data/city.json').then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status} loading city.json`);
-        return r.json() as Promise<CityData>;
-      }),
-      fetch('/data/heightfield.json').then((r) => {
-        if (!r.ok) throw new Error(`HTTP ${r.status} loading heightfield.json`);
-        return r.json() as Promise<HeightfieldData>;
-      }),
-    ]);
+  const noopHandle = (): GameEngineHandle => ({
+    setPreset: () => {},
+    setCameraPreset: () => {},
+    setChaseDistance: () => {},
+    setInteriorCamOffset: () => {},
+    setInteriorCamHeightOffset: () => {},
+    setChaseCamOffsets: () => {},
+    setDrawDistance: () => {},
+    setHeadlights: () => {},
+    setMouseLook: () => {},
+    setMuted: () => {},
+    unlockAudio: () => {},
+    setPaused: () => {},
+    setHapticsEnabled: () => {},
+    setSteerSensitivity: () => {},
+    setThrottleOverride: () => {},
+    setClutchOverride: () => {},
+    requestGear: () => {},
+    triggerIgnitionAction: () => {},
+    resetCar: () => {},
+    dispose: () => {},
+  });
 
+  try {
+    callbacks.onLoadProgress('Загрузка 3D-карты города...', 0.14);
+    cityVisual = await loadGlbCityVisual(renderer.capabilities.getMaxAnisotropy(), {
+      isSoftwareGl,
+    });
     if (disposed) {
-      return {
-        setPreset: () => {},
-        setCameraPreset: () => {},
-        setPaused: () => {},
-        setHapticsEnabled: () => {},
-        setThrottleOverride: () => {},
-        setClutchOverride: () => {},
-        requestGear: () => {},
-        triggerIgnitionAction: () => {},
-        resetCar: () => {},
-        dispose: () => {},
-      };
+      cityVisual.dispose();
+      return noopHandle();
     }
 
-    callbacks.onLoadProgress('Построение тестового участка города...', 0.32);
-    setHeightfield(hfJson);
-    const sectorCity = extractCitySector(cityJson, 0, 140, 520);
-    world = buildWorld(sectorCity);
-    configureTerrain(world);
-    surfaceIndex = createWorldSurfaceIndex(world);
-
-    cityVisual = buildCityTestSectorVisual(world, renderer.capabilities.getMaxAnisotropy(), {
-      treesEnabled: QUALITY_PRESETS[activePresetId].treesEnabled,
-    });
+    const initPreset = QUALITY_PRESETS[activePresetId];
+    cityVisual.setShadows(initPreset.shadows, activePresetId === 'high' || activePresetId === 'ultra');
     scene.add(cityVisual.group);
+    surfaceIndex = cityVisual.surfaceIndex;
+    world = cityVisual.obstacleWorld;
+    spawnPose = cityVisual.spawnPose;
     buildCameraColliders(cityVisual.group);
 
-    spawnPose = findSpawnPose(world);
-    const spawnSurf = surfaceIndex.sample(spawnPose.x, spawnPose.z, spawnPose.y);
-    spawnPose.y = spawnSurf.height;
-    spawnPose.normal = spawnSurf.normal;
-
-    callbacks.onLoadProgress('Загрузка Lada Priora (23 МБ)...', 0.45);
+    callbacks.onLoadProgress('Загрузка Lada Priora (23 МБ)...', 0.42);
     prioraAsset = await loadPrioraModel({
       manifestUrl: '/models/priora.manifest.json',
       maxAnisotropy: renderer.capabilities.getMaxAnisotropy(),
@@ -928,7 +1114,7 @@ export async function mountGameEngine(
       onProgress: (frac) => {
         callbacks.onLoadProgress(
           `Загрузка Lada Priora (${Math.round(frac * 100)}%)...`,
-          0.45 + frac * 0.45,
+          0.42 + frac * 0.48,
         );
       },
     });
@@ -936,18 +1122,7 @@ export async function mountGameEngine(
     if (disposed) {
       prioraAsset.dispose();
       cityVisual.dispose();
-      return {
-        setPreset: () => {},
-        setCameraPreset: () => {},
-        setPaused: () => {},
-        setHapticsEnabled: () => {},
-        setThrottleOverride: () => {},
-        setClutchOverride: () => {},
-        requestGear: () => {},
-        triggerIgnitionAction: () => {},
-        resetCar: () => {},
-        dispose: () => {},
-      };
+      return noopHandle();
     }
 
     prioraAsset.setLod(QUALITY_PRESETS[activePresetId].prioraLod);
@@ -977,6 +1152,7 @@ export async function mountGameEngine(
       controls.update();
     }
 
+    cityVisual.updateDrawDistance(camera.position.x, camera.position.z, drawDistanceM);
     if (!isSoftwareGl) {
       callbacks.onLoadProgress('Компиляция шейдеров...', 0.96);
       renderer.compile(scene, camera);
@@ -1014,7 +1190,9 @@ export async function mountGameEngine(
     if (clutchKeyHeld) {
       clutchCurrent = Math.min(1, clutchCurrent + 10 * stepDt);
     } else {
-      const releaseRate = smoothClutchActive ? 0.34 : 14;
+      // Shift drops the clutch realistically (~0.15s) so dumping without gas stalls.
+      // Hold KeyQ to feather smoothly through the bite point (~0.42 /s).
+      const releaseRate = smoothClutchActive ? 0.42 : 6.5;
       clutchCurrent = Math.max(0, clutchCurrent - releaseRate * stepDt);
       if (clutchCurrent === 0) smoothClutchActive = false;
     }
@@ -1054,7 +1232,7 @@ export async function mountGameEngine(
     const gearReq = pendingGearRequest;
     pendingGearRequest = null;
 
-    return combineInputSources({
+    const combined = combineInputSources({
       keyboardSteer: kLeft - kRight,
       keyboardThrottle: kThrottle,
       keyboardBrake: kBrake,
@@ -1067,6 +1245,8 @@ export async function mountGameEngine(
       clutchOverride,
       pendingGearRequest: gearReq,
     });
+    combined.steer = THREE.MathUtils.clamp(combined.steer * steerSensitivity, -1, 1);
+    return combined;
   };
 
   const afterDraw = (cb: () => void) => {
@@ -1150,13 +1330,15 @@ export async function mountGameEngine(
         steps++;
       }
 
-      // Physical vibrations strictly driven by mechanical state (0 when off or smooth cruise)
-      const vibAmp = drivetrain.telemetry.vibrationIntensity;
-      const vibFreq = drivetrain.telemetry.vibrationFreqHz;
-      if (vibAmp > 0.005 && vibFreq > 0) {
+      // Physical chassis shudder only during heavy high-gear lugging while rolling (never at idle/clutch press)
+      const isLugShudder =
+        drivetrain.telemetry.vibrationEvent === 'lug' && chassis.telemetry.speedKmh > 3;
+      const vibAmp = isLugShudder ? drivetrain.telemetry.vibrationIntensity : 0;
+      const vibFreq = isLugShudder ? drivetrain.telemetry.vibrationFreqHz : 0;
+      if (vibAmp > 0.05 && vibFreq > 0) {
         vibPhase = (vibPhase + vibFreq * 2 * Math.PI * dt) % (Math.PI * 20);
-        vibOffsetY = Math.sin(vibPhase) * vibAmp * 0.0048;
-        vibRoll = Math.sin(vibPhase * 1.35) * vibAmp * 0.0036;
+        vibOffsetY = Math.sin(vibPhase) * vibAmp * 0.0028;
+        vibRoll = Math.sin(vibPhase * 1.3) * vibAmp * 0.0022;
       } else {
         vibOffsetY = 0;
         vibRoll = 0;
@@ -1171,11 +1353,46 @@ export async function mountGameEngine(
         updateShadowAndContact();
       }
 
-      // Smooth G-force cues for chase & interior cameras
+      // Smooth G-force cues for chase & interior cameras (deadzone when stationary so parked car never jitters)
+      const movingEnoughForG = Math.abs(chassis.telemetry.speedKmh) > 1.2;
+      const rawLongG = movingEnoughForG ? chassis.telemetry.accelLongG : 0;
+      const rawLatG = movingEnoughForG ? chassis.telemetry.accelLatG : 0;
       const kG = 1 - Math.exp(-8 * dt);
-      _smoothAccelLong.v += (chassis.telemetry.accelLongG - _smoothAccelLong.v) * kG;
-      _smoothAccelLat.v += (chassis.telemetry.accelLatG - _smoothAccelLat.v) * kG;
+      _smoothAccelLong.v += (rawLongG - _smoothAccelLong.v) * kG;
+      _smoothAccelLat.v += (rawLatG - _smoothAccelLat.v) * kG;
+
+      // Инерционная пружина камеры (ТОЛЬКО вид, физика кузова не затрагивается).
+      // Раньше: k=85, c=10 -> ζ≈0.54, т.е. ~13% перелёта и «качели» после каждого разгона/торможения.
+      // Теперь: ω≈9 рад/с, ζ≈0.95 -> камера мягко доезжает до цели без отскока.
+      const surgeGoal = THREE.MathUtils.clamp(rawLongG * 1.0, -0.55, 0.6);
+      const surgeDt = Math.min(dt, 1 / 30); // устойчивость явного шага при просадках FPS
+      _surge.v += ((surgeGoal - _surge.x) * SURGE_STIFFNESS - _surge.v * SURGE_DAMPING) * surgeDt;
+      _surge.x += _surge.v * surgeDt;
+
+      // Реальный угол передних колёс -> виджет руля (без дополнительной фильтрации = без запаздывания).
+      // Знак как в prioraLoader: steerAngleRad > 0 = поворот влево = +steer.
+      const touchVis = getTouchState();
+      const frontSteerRad = (chassis.wheels[0].steerAngleRad + chassis.wheels[1].steerAngleRad) * 0.5;
+      const steerNorm = THREE.MathUtils.clamp(frontSteerRad / STEER_VISUAL_FULL_LOCK_RAD, -1, 1);
+      touchVis.steerVisual = steerNorm;
+
+      // Drive 3D steering wheel (exact column axis, ±540°), 5+R H-gate shifter animation & brake/headlights
+      if (prioraAsset) {
+        prioraAsset.updateInteriorControls(
+          steerNorm,
+          drivetrain?.gear ?? 'N',
+          dt,
+          drivetrain?.telemetry.vibrationIntensity ?? 0,
+        );
+        prioraAsset.setBrakeLights(chassis.telemetry.brake);
+      }
     }
+
+    audio.update(dt, {
+      paused,
+      drivetrain: drivetrain?.telemetry ?? null,
+      physics: chassis?.telemetry ?? null,
+    });
 
     // Update active camera rig
     if (prioraAsset && chassis) {
@@ -1213,6 +1430,11 @@ export async function mountGameEngine(
     }
 
     sky.position.copy(camera.position);
+    lastCullTick++;
+    if (cityVisual && lastCullTick >= 6) {
+      lastCullTick = 0;
+      cityVisual.updateDrawDistance(camera.position.x, camera.position.z, drawDistanceM);
+    }
     renderer.render(scene, camera);
 
     frameCounter++;
@@ -1266,6 +1488,7 @@ export async function mountGameEngine(
     dynamicRenderScale = preset.renderScale;
     renderer.shadowMap.enabled = !isSoftwareGl && preset.shadows;
     sun.castShadow = !isSoftwareGl && preset.shadows;
+    cityVisual?.setShadows(preset.shadows, id === 'high' || id === 'ultra');
     if (prioraAsset) {
       prioraAsset.setLod(preset.prioraLod);
       prioraAsset.setShadows(!isSoftwareGl && preset.shadows);
@@ -1279,12 +1502,68 @@ export async function mountGameEngine(
   return {
     setPreset: applyPreset,
     setCameraPreset: setCameraPresetInternal,
+    setChaseDistance: (distance: ChaseDistance) => {
+      const idx = CHASE_DISTANCE_IDS.indexOf(distance);
+      if (idx >= 0) chaseViewIndex = idx;
+    },
+    setInteriorCamOffset: (offsetM: number) => {
+      interiorCamOffsetM = THREE.MathUtils.clamp(Number.isFinite(offsetM) ? offsetM : 0, -0.22, 0.22);
+      if (activeCamPreset === 'interior') updateInteriorCamera(0, true);
+    },
+    setInteriorCamHeightOffset: (offsetM: number) => {
+      interiorHeightOffsetM = THREE.MathUtils.clamp(Number.isFinite(offsetM) ? offsetM : 0, -0.14, 0.16);
+      if (activeCamPreset === 'interior') updateInteriorCamera(0, true);
+    },
+    setChaseCamOffsets: (distanceOffsetM: number, heightOffsetM: number) => {
+      chaseDistanceOffsetM = THREE.MathUtils.clamp(
+        Number.isFinite(distanceOffsetM) ? distanceOffsetM : 0,
+        -1.5,
+        3.0,
+      );
+      chaseHeightOffsetM = THREE.MathUtils.clamp(
+        Number.isFinite(heightOffsetM) ? heightOffsetM : 0,
+        -0.7,
+        1.8,
+      );
+      if (activeCamPreset === 'chase') {
+        rigReady = false;
+        updateChaseCamera(0);
+      }
+    },
+    setDrawDistance: (meters: number) => {
+      drawDistanceM = THREE.MathUtils.clamp(Number.isFinite(meters) ? meters : 680, 280, 1400);
+      applyRendererSize();
+      cityVisual?.updateDrawDistance(camera.position.x, camera.position.z, drawDistanceM);
+    },
+    setHeadlights: (on: boolean) => {
+      headlightsOn = Boolean(on);
+      prioraAsset?.setHeadlights(headlightsOn);
+    },
+    setMouseLook: (enabled: boolean) => {
+      mouseLookEnabled = enabled;
+      if (!enabled) {
+        if (lookPointerId !== null) endLook();
+        if (lookLocked) unlockMouseLook();
+      }
+    },
+    setMuted: (muted: boolean) => {
+      audio.setMuted(muted);
+    },
+    unlockAudio: () => {
+      audio.unlock();
+    },
     setPaused: (next) => {
       paused = next;
-      if (next) clearInputs();
+      if (next) {
+        clearInputs();
+        if (lookLocked) unlockMouseLook();
+      }
     },
     setHapticsEnabled: (enabled) => {
       hapticsEnabled = enabled;
+    },
+    setSteerSensitivity: (val) => {
+      steerSensitivity = THREE.MathUtils.clamp(Number.isFinite(val) ? val : 1.0, 0.4, 2.2);
     },
     setThrottleOverride: (val) => {
       throttleOverride = val;
@@ -1293,9 +1572,13 @@ export async function mountGameEngine(
       clutchOverride = val;
     },
     requestGear: (gear) => {
+      audio.unlock();
       pendingGearRequest = gear;
     },
-    triggerIgnitionAction: triggerIgnition,
+    triggerIgnitionAction: () => {
+      audio.unlock();
+      triggerIgnition();
+    },
     resetCar: (dropHeightM = 0) => {
       if (!chassis || !prioraAsset) return;
       chassis = createCarChassisState({
@@ -1315,6 +1598,7 @@ export async function mountGameEngine(
       const t = getTouchState();
       t.steerActive = false;
       t.steerValue = 0;
+      t.steerVisual = 0;
       t.throttle = 0;
       t.brake = 0;
       t.clutchSticky = 0;
@@ -1328,6 +1612,7 @@ export async function mountGameEngine(
       _prevCarPos.copy(prioraAsset.root.position);
       updateShadowAndContact();
       rigReady = false; // the car teleported: snap the camera with it
+      _surge.x = _surge.v = 0;
       resetFreeLook();
       if (activeCamPreset === 'chase') updateChaseCamera(0);
       else setCameraPresetInternal(activeCamPreset);
@@ -1343,15 +1628,20 @@ export async function mountGameEngine(
       document.removeEventListener('visibilitychange', clearInputs);
       controls.dispose();
       endLook();
+      unlockMouseLook();
       renderer.domElement.removeEventListener('pointerdown', onLookDown);
       renderer.domElement.removeEventListener('pointermove', onLookMove);
       renderer.domElement.removeEventListener('pointerup', onLookUp);
       renderer.domElement.removeEventListener('pointercancel', onLookUp);
       renderer.domElement.removeEventListener('lostpointercapture', onLookUp);
-      window.removeEventListener('blur', endLook);
+      renderer.domElement.removeEventListener('auxclick', onAuxClick);
+      window.removeEventListener('mousemove', onLockedMouseMove);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
+      window.removeEventListener('blur', onLookBlur);
       colliderMeshes.forEach((m) => m.geometry.dispose());
       colliderMaterial.dispose();
       colliderCells.clear();
+      audio.dispose();
       prioraAsset?.dispose();
       cityVisual?.dispose();
       envTex.dispose();

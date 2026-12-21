@@ -242,6 +242,7 @@ export function resolveBuildingCollisions(
   halfWidth: number,
   halfLength: number,
   world?: WorldModel | null,
+  carY?: number,
 ): BuildingCollisionResult {
   if (!world) {
     return {hit: false, pushX: 0, pushZ: 0, normalX: 0, normalZ: 0};
@@ -261,6 +262,10 @@ export function resolveBuildingCollisions(
 
   for (let bIdx = 0; bIdx < near.length; bIdx++) {
     const b = near[bIdx];
+    if (carY !== undefined) {
+      if (b.minY !== undefined && b.minY > carY + 1.8) continue;
+      if (b.maxY !== undefined && b.maxY < carY + 0.22) continue;
+    }
     if (
       posX < b.aabb.minX - halfLength - 1 ||
       posX > b.aabb.maxX + halfLength + 1 ||

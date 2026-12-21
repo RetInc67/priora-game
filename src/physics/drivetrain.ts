@@ -75,12 +75,14 @@ const INTAKE_RISE_SEC = 0.06;
 const INTAKE_FALL_SEC = 0.14;
 /** Просадка оборотов, при которой регулятор холостого хода отдаёт весь запас. */
 const IDLE_FULL_AUTHORITY_DROOP_RPM = 220;
-/** Доли stallRpm: ниже DEAD двигатель не восстановится, выше FULL горит полноценно. */
-const STALL_DEAD_FRACTION = 0.55;
-const COMBUSTION_FULL_FRACTION = 0.9;
+/** Доли stallRpm: ниже DEAD двигатель глохнет мгновенно, выше FULL горит полноценно. */
+const STALL_DEAD_FRACTION = 0.60;
+const COMBUSTION_FULL_FRACTION = 0.92;
 /** Трение скольжения диска относительно трения покоя. */
 const CLUTCH_KINETIC_RATIO = 0.88;
 const CLUTCH_SLIP_THRESHOLD_RAD_S = 4;
+/** При полностью выжатом сцеплении двигатель отделён от колёс и не должен глохнуть от их остановки. */
+const CLUTCH_STALL_RELEASE = 0.82;
 /** Запас оборотов сверх отсечки, после которого понижение передачи блокируется. */
 const DOWNSHIFT_OVERREV_MARGIN_RPM = 800;
 
@@ -158,13 +160,21 @@ export function attemptGearShift(
   targetGear: GearId,
   clutchPedal: number,
   forwardSpeedKmh: number,
+  throttle = 0,
 ): GearShiftResult {
   if (targetGear === state.gear) {
     return {shifted: false, gear: state.gear, error: null};
   }
 
-  // Shifting into Neutral is always permitted
+  // Под нагрузкой шестерни зажаты: нейтраль без сцепления доступна только после сброса газа.
   if (targetGear === 'N') {
+    if (clutchPedal <= 0.7 && throttle > 0.05) {
+      const msg = 'Сбросьте газ или выжмите сцепление!';
+      state.grindTimerSec = PRIORA_PHYSICS.transmission.shiftGrindDurationSec;
+      state.lastGearError = msg;
+      state.lastGearErrorTimerSec = 1.6;
+      return {shifted: false, gear: state.gear, error: msg};
+    }
     state.gear = 'N';
     state.lastGearError = null;
     state.lastGearErrorTimerSec = 0;
@@ -179,7 +189,7 @@ export function attemptGearShift(
 
   if (
     (engineTurning || carMoving) &&
-    clutchPedal < PRIORA_PHYSICS.transmission.minClutchToShift
+    clutchPedal <= PRIORA_PHYSICS.transmission.minClutchToShift
   ) {
     const msg = 'Выжмите сцепление!';
     state.grindTimerSec = PRIORA_PHYSICS.transmission.shiftGrindDurationSec;
@@ -272,6 +282,7 @@ function computeEngineStepTorque(
   throttle: number,
   keyCranking: boolean,
   dt: number,
+  clutchPedal: number,
 ): {netEngineTorqueNm: number; crankSpinning: boolean} {
   const cfg = PRIORA_PHYSICS;
   const eng = cfg.engine;
@@ -314,11 +325,25 @@ function computeEngineStepTorque(
     const starting = state.postStartFlareSec > 0;
     const deadRpm = eng.stallRpm * STALL_DEAD_FRACTION;
 
-    // Таймер копится ниже stallRpm и плавно откатывается, если обороты вернулись
-    if (!starting && rpm < eng.stallRpm) state.stallTimerSec += dt;
-    else state.stallTimerSec = Math.max(0, state.stallTimerSec - 2 * dt);
+    // Сцепление разрывает механическую связь с колёсами: остановка колёс
+    // не должна продолжать таймер заглохания двигателя.
+    if (clutchPedal >= CLUTCH_STALL_RELEASE) {
+      state.stallTimerSec = 0;
+    } else if (rpm < eng.stallRpm) {
+      state.stallTimerSec = Math.min(eng.stallHoldSec, state.stallTimerSec + dt);
+    } else {
+      // Плавный спад таймера при возврате оборотов выше порога
+      state.stallTimerSec = Math.max(0, state.stallTimerSec - 2.5 * dt);
+    }
 
-    if (!starting && (rpm < deadRpm || state.stallTimerSec >= eng.stallHoldSec)) {
+    const immediateDeadStall = rpm < deadRpm && clutchPedal < CLUTCH_STALL_RELEASE;
+    const heldBelowStall =
+      !starting &&
+      clutchPedal < CLUTCH_STALL_RELEASE &&
+      rpm < eng.stallRpm &&
+      state.stallTimerSec >= eng.stallHoldSec;
+
+    if (immediateDeadStall || heldBelowStall) {
       state.ignition = 'stalled';
       state.stallPulseTimerSec = 0.28;
       state.idleIntegral = 0;
@@ -452,6 +477,14 @@ function finalizeTelemetry(
     vibrationFreqHz = Math.max(6, (rpm / 60) * 2);
     vibrationEvent = 'crank';
   }
+  if (prep.engagement > 0.02 && prep.engagement < 0.98 && prep.clutchSlipping) {
+    const biteVib = 0.10 + 0.12 * prep.engagement;
+    if (biteVib > vibrationIntensity) {
+      vibrationIntensity = biteVib;
+      vibrationFreqHz = 28;
+      vibrationEvent = 'slip';
+    }
+  }
   if (lugging) {
     const lugFactor = clamp((eng.luggingRpmThreshold - rpm) / 650, 0.1, 1) * throttle;
     const lugVib = 0.2 + 0.38 * lugFactor;
@@ -461,35 +494,12 @@ function finalizeTelemetry(
       vibrationEvent = 'lug';
     }
   }
-  if (
-    prep.totalRatio !== 0 &&
-    prep.engagement > 0.05 &&
-    prep.engagement < 0.96 &&
-    Math.abs(clutchSlipRpm) > 90 &&
-    Math.abs(avgClutchTorqueNm) > 25
-  ) {
-    const slipPowerNorm = clamp(
-      (Math.abs(avgClutchTorqueNm) * Math.abs(clutchSlipRpm)) / 120000,
-      0,
-      0.38,
-    );
-    if (slipPowerNorm > vibrationIntensity) {
-      vibrationIntensity = slipPowerNorm;
-      vibrationFreqHz = 21;
-      vibrationEvent = 'slip';
-    }
-  }
   if (state.fuelCut && throttle > 0.5) {
     if (0.26 > vibrationIntensity) {
       vibrationIntensity = 0.26;
       vibrationFreqHz = 16;
       vibrationEvent = 'fuelcut';
     }
-  }
-  if (state.ignition === 'running' && rpm < 980 && vibrationIntensity === 0) {
-    vibrationIntensity = 0.045;
-    vibrationFreqHz = (rpm / 60) * 2;
-    vibrationEvent = 'idle';
   }
 
   const t = state.telemetry;
@@ -541,7 +551,7 @@ function advanceTimersAndGear(
     state.postStartFlareSec = Math.max(0, state.postStartFlareSec - dt);
   }
   if (input.gearRequest !== undefined && input.gearRequest !== null) {
-    attemptGearShift(state, input.gearRequest, clutchPedal, forwardSpeedKmh);
+    attemptGearShift(state, input.gearRequest, clutchPedal, forwardSpeedKmh, input.throttle);
   }
 }
 
@@ -561,6 +571,8 @@ export function prepareCoupledDrivetrainStep(
     omegaFR: number,
     tireTorqueFL: number,
     tireTorqueFR: number,
+    brakeCapFL?: number,
+    brakeCapFR?: number,
   ) => number;
   finalize: (wheelAvgOmega: number) => DrivetrainStepResult;
 } {
@@ -574,6 +586,7 @@ export function prepareCoupledDrivetrainStep(
     throttle,
     input.keyCranking,
     dt,
+    clutchPedal,
   );
   const engagement = computeClutchEngagement(clutchPedal);
   const gearRatio = cfg.transmission.gears[state.gear];
@@ -604,6 +617,8 @@ export function prepareCoupledDrivetrainStep(
     omegaFR: number,
     tireTorqueFL: number,
     tireTorqueFR: number,
+    brakeCapFL = 0,
+    brakeCapFR = 0,
   ): number => {
     let clutchT = 0;
     let engineTorque = netEngineTorqueNm;
@@ -613,10 +628,25 @@ export function prepareCoupledDrivetrainStep(
     if (totalRatio !== 0 && cap > 0.05) {
       const wheelAvg = 0.5 * (omegaFL + omegaFR);
       const totalTireTorque = tireTorqueFL + tireTorqueFR;
+      const totalBrakeCap = brakeCapFL + brakeCapFR;
       const omegaEFree = state.omegaEngineRadPerSec + netEngineTorqueNm * invIe * subDt;
-      const omegaWFree = wheelAvg - (totalTireTorque / (2 * Iw)) * subDt;
+
+      // Apply tire + rolling resistance first, then clamp wheel deceleration via brake torque
+      // so holding brakes at standstill never flips omegaWFree backward in the clutch solver.
+      const omegaWAfterTire = wheelAvg - (totalTireTorque / (2 * Iw)) * subDt;
+      const maxBrakeDeltaW = (totalBrakeCap / (2 * Iw)) * subDt;
+      const omegaWFree =
+        Math.abs(omegaWAfterTire) <= maxBrakeDeltaW
+          ? 0
+          : omegaWAfterTire - Math.sign(omegaWAfterTire) * maxBrakeDeltaW;
+
+      // When brakes hold wheels still against clutch engagement, treat the braked wheels as
+      // anchored (infinite inertia up to totalBrakeCap) so dumping the clutch on the brake stalls cleanly.
+      const wheelHeldByBrake = omegaWFree === 0 && totalBrakeCap > 20;
+      const invIwEff = wheelHeldByBrake ? 0 : invIwGb;
+
       const rawSyncClutchT =
-        (omegaEFree - omegaWFree * totalRatio) / ((invIe + invIwGb) * subDt);
+        (omegaEFree - omegaWFree * totalRatio) / ((invIe + invIwEff) * subDt);
       const slip = state.omegaEngineRadPerSec - wheelAvg * totalRatio;
       const limit =
         Math.abs(slip) > CLUTCH_SLIP_THRESHOLD_RAD_S ? cap * CLUTCH_KINETIC_RATIO : cap;
@@ -625,6 +655,15 @@ export function prepareCoupledDrivetrainStep(
         clutchT = Math.sign(rawSyncClutchT) * limit;
       } else {
         clutchT = rawSyncClutchT;
+      }
+
+      // If the brake cannot hold the full clutch torque, fall back to dynamic wheel acceleration
+      if (wheelHeldByBrake && Math.abs(clutchT * totalRatio * eff) > totalBrakeCap) {
+        const excessAxleT = clutchT * totalRatio * eff - Math.sign(clutchT * totalRatio) * totalBrakeCap;
+        const dynRaw =
+          (omegaEFree - (totalBrakeCap > 0 ? Math.sign(excessAxleT) * 0 : 0)) /
+          ((invIe + invIwGb) * subDt);
+        clutchT = clamp(dynRaw, -limit, limit);
       }
 
       // Заглохший двигатель на передаче удерживает машину компрессией

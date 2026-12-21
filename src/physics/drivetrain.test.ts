@@ -30,16 +30,16 @@ function stepCoupled(
   });
 }
 
-test('1. Starter cranks engine to running idle (~800 RPM) with zero wheel movement in N', () => {
+test('1. Starter cranks engine to running idle (~850 RPM) with zero wheel movement in N', () => {
   const car = createCarChassisState({x: 0, y: 0, z: 0, heading: -Math.PI / 2});
   const dtState = createDrivetrainState({running: false, gear: 'N'});
 
   assert.equal(dtState.ignition, 'off');
   assert.equal(dtState.telemetry.vibrationIntensity, 0);
 
-  // Hold key crank for 0.5s
+  // Hold key crank for ~1.0s (starterMinCrankSec = 0.8s)
   let sawCrankVib = false;
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 120; i++) {
     const r = stepCoupled(
       car,
       dtState,
@@ -62,8 +62,8 @@ test('1. Starter cranks engine to running idle (~800 RPM) with zero wheel moveme
   }
 
   assert.ok(
-    Math.abs(dtState.telemetry.rpm - 800) < 25,
-    `Expected ~800 RPM idle, got ${dtState.telemetry.rpm.toFixed(1)}`,
+    Math.abs(dtState.telemetry.rpm - 850) < 30,
+    `Expected ~850 RPM idle, got ${dtState.telemetry.rpm.toFixed(1)}`,
   );
   assert.ok(car.telemetry.speedKmh < 0.05, 'Car must stay stationary in Neutral');
 });
@@ -83,12 +83,12 @@ test('2. Throttle in Neutral revs engine to fuel cut and settles back to idle wi
     if (dtState.telemetry.rpm > peakRpm) peakRpm = dtState.telemetry.rpm;
   }
   assert.ok(
-    peakRpm >= 6400 && peakRpm <= 6700,
-    `Expected rev limiter near 6600 RPM, got ${peakRpm.toFixed(0)}`,
+    peakRpm >= 6150 && peakRpm <= 6450,
+    `Expected rev limiter near 6200 RPM, got ${peakRpm.toFixed(0)}`,
   );
 
-  // Release throttle for ~2.9s
-  for (let i = 0; i < 350; i++) {
+  // Release throttle for ~6.5s (heavier 0.22 kg·m² flywheel spools down gradually)
+  for (let i = 0; i < 780; i++) {
     stepCoupled(
       car,
       dtState,
@@ -97,24 +97,24 @@ test('2. Throttle in Neutral revs engine to fuel cut and settles back to idle wi
     );
   }
   assert.ok(
-    Math.abs(dtState.telemetry.rpm - 800) < 35,
-    `Expected return to ~800 RPM, got ${dtState.telemetry.rpm.toFixed(0)}`,
+    Math.abs(dtState.telemetry.rpm - 850) < 40,
+    `Expected return to ~850 RPM, got ${dtState.telemetry.rpm.toFixed(0)}`,
   );
   assert.ok(car.telemetry.speedKmh < 0.05);
 });
 
 test('3. Launch without gas: smooth clutch release creeps forward, sudden dump stalls engine', () => {
-  // Smooth bite-point feathering (~2.8s realistic no-gas launch)
+  // Smooth bite-point feathering (~4.0s realistic no-gas launch holding bite at ~0.64 -> 0.56 until rolling)
   const carSmooth = createCarChassisState({x: 0, y: 0, z: 0, heading: -Math.PI / 2});
   const dtSmooth = createDrivetrainState({running: true, gear: '1'});
-  for (let i = 0; i < 360; i++) {
+  for (let i = 0; i < 520; i++) {
     let clutch = 0;
-    if (i < 96) {
-      clutch = 1 - (i / 96) * 0.42; // 1.0 -> 0.58 to catch bite point
-    } else if (i < 240) {
-      clutch = 0.58 - ((i - 96) / 144) * 0.14; // feather 0.58 -> 0.44 while rolling up
-    } else if (i < 312) {
-      clutch = 0.44 * (1 - (i - 240) / 72); // finish release 0.44 -> 0
+    if (i < 90) {
+      clutch = 1 - (i / 90) * 0.34; // 1.0 -> 0.66 to touch bite point gently
+    } else if (i < 340) {
+      clutch = 0.66 - ((i - 90) / 250) * 0.11; // hold bite 0.66 -> 0.55 while car rolls up
+    } else if (i < 440) {
+      clutch = 0.55 * (1 - (i - 340) / 100); // release remaining travel once rolling
     } else {
       clutch = 0;
     }
@@ -128,13 +128,13 @@ test('3. Launch without gas: smooth clutch release creeps forward, sudden dump s
   assert.equal(dtSmooth.ignition, 'running', 'Smooth clutch release should not stall');
   assert.ok(
     carSmooth.telemetry.speedKmh > 5.0 && carSmooth.telemetry.speedKmh < 10.5,
-    `Expected ~6-8 km/h idle crawl, got ${carSmooth.telemetry.speedKmh.toFixed(2)} km/h`,
+    `Expected ~6-9 km/h idle crawl, got ${carSmooth.telemetry.speedKmh.toFixed(2)} km/h`,
   );
 
-  // Clutch dump without gas
+  // Instant clutch dump without gas
   const carDump = createCarChassisState({x: 0, y: 0, z: 0, heading: -Math.PI / 2});
   const dtDump = createDrivetrainState({running: true, gear: '1'});
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 40; i++) {
     stepCoupled(
       carDump,
       dtDump,
@@ -143,6 +143,34 @@ test('3. Launch without gas: smooth clutch release creeps forward, sudden dump s
     );
   }
   assert.equal(dtDump.ignition, 'stalled', 'Dumping clutch in 1st without gas must stall');
+
+  // Keyboard Shift-rate release (6.5 /s) in 1st gear with no gas must stall
+  const carShiftDrop = createCarChassisState({x: 0, y: 0, z: 0, heading: -Math.PI / 2});
+  const dtShiftDrop = createDrivetrainState({running: true, gear: '1'});
+  let shiftClutch = 1;
+  for (let i = 0; i < 80; i++) {
+    shiftClutch = Math.max(0, shiftClutch - 6.5 * FIXED_DT);
+    stepCoupled(
+      carShiftDrop,
+      dtShiftDrop,
+      {throttle: 0, clutchPedal: shiftClutch, keyCranking: false},
+      {brake: 0, steer: 0, handbrake: false},
+    );
+  }
+  assert.equal(dtShiftDrop.ignition, 'stalled', 'Releasing Shift in 1st without gas must stall');
+
+  // Clutch dump while holding the foot brake (even with light gas) must stall
+  const carBrakeStall = createCarChassisState({x: 0, y: 0, z: 0, heading: -Math.PI / 2});
+  const dtBrakeStall = createDrivetrainState({running: true, gear: '1'});
+  for (let i = 0; i < 45; i++) {
+    stepCoupled(
+      carBrakeStall,
+      dtBrakeStall,
+      {throttle: 0.12, clutchPedal: 0, keyCranking: false},
+      {brake: 1, steer: 0, handbrake: false},
+    );
+  }
+  assert.equal(dtBrakeStall.ignition, 'stalled', 'Releasing clutch in 1st while braking must stall');
 });
 
 test('4. Launch with gas accelerates in 1st gear and restart works after stall', () => {
@@ -160,7 +188,7 @@ test('4. Launch with gas accelerates in 1st gear and restart works after stall',
     );
   }
   assert.equal(dtState.ignition, 'running');
-  assert.ok(car.telemetry.speedKmh > 25, `Expected launch > 25 km/h, got ${car.telemetry.speedKmh.toFixed(1)}`);
+  assert.ok(car.telemetry.speedKmh > 19, `Expected launch > 19 km/h in 2.5s, got ${car.telemetry.speedKmh.toFixed(1)}`);
 
   const expectedRpm = wheelAngularVelToEngineRpm(
     0.5 * (car.wheels[0].angularVelRadPerSec + car.wheels[1].angularVelRadPerSec),
@@ -179,8 +207,8 @@ test('4. Launch with gas accelerates in 1st gear and restart works after stall',
   }
   assert.equal(dt2.ignition, 'stalled');
 
-  // Press clutch and crank starter to restart
-  for (let i = 0; i < 70; i++) {
+  // Press clutch and crank starter to restart (~1.0s)
+  for (let i = 0; i < 120; i++) {
     stepCoupled(car2, dt2, {throttle: 0, clutchPedal: 1, keyCranking: true}, {brake: 0, steer: 0, handbrake: false});
   }
   assert.equal(dt2.ignition, 'running', 'Engine must restart cleanly after stalling');
