@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
-import {DRACOLoader} from 'three/addons/loaders/DRACOLoader.js';
 import {
   groundHeight,
   minGroundUnder,
@@ -29,8 +28,6 @@ import {
 import {
   assertValidGlbBuffer,
   fetchBinaryChecked,
-  fetchJsonChecked,
-  glbNeedsDraco,
 } from '../utils/assetFetch';
 import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 
@@ -836,116 +833,53 @@ export interface GlbCityVisual extends CitySectorVisual {
   updateDrawDistance: (camX: number, camZ: number, drawDistanceM: number) => void;
 }
 
-const CITY_CHUNK_SIZE_M = 120;
+const CITY_CHUNK_SIZE_M = 80;
 /**
- * big_city_72.glb is authored at 1:1 real-world meters:
- *  - 10 m × 10 m modular road tiles (8 m drivable asphalt + 1 m sidewalks)
- *  - 30 m × 30 m roundabouts, 5 m elevated bridge deck, 6.75 m street lights
- *  - footprint ≈ 720 m × 740 m
+ * russian_streets (uncompressed obj2gltf GLB split into map.part00..02, listed in parts.txt):
+ *  - footprint ≈ 238 m × 196 m (1,438 meshes, 194 materials, 168 stub 1x1/324B textures)
+ *  - All embedded images are empty Assetto Corsa placeholders -> rescued with high-detail Canvas PBR maps
+ *  - Loaded by concatenating parts from parts.txt into a single Blob via GLTFLoader (no DRACOLoader)
  */
 const CITY_MODEL_SCALE = 1.0;
 
-/**
- * Generates a crisp nearest-filtered 16×16-cell Kenney City Kit (Roads) colormap texture
- * matching the UV swatches embedded in big_city_72.glb (which ships without its PNG image).
- */
-function createKenneyColormapTexture(): THREE.CanvasTexture {
-  const SIZE = 256;
-  const CELL = SIZE / 16; // 16 px per UV column/row (u = col/16 + 0.03125)
-  const canvas = document.createElement('canvas');
-  canvas.width = SIZE;
-  canvas.height = SIZE;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = '#9d9b94';
-  ctx.fillRect(0, 0, SIZE, SIZE);
-
-  const fillRange = (col: number, vMin: number, vMax: number, color: string) => {
-    const x = col * CELL;
-    const y0 = Math.floor(vMin * SIZE);
-    const y1 = Math.ceil(vMax * SIZE);
-    ctx.fillStyle = color;
-    ctx.fillRect(x, y0, CELL, Math.max(1, y1 - y0));
-  };
-
-  // Col 0 (u≈0.03): asphalt outer shoulder (v>0.74) & warm streetlamp bulb (v≈0.63)
-  fillRange(0, 0.74, 1.0, '#3d4149');
-  fillRange(0, 0.56, 0.72, '#ffe89c');
-
-  // Col 1 (u≈0.09): sign white graphics/borders, cone reflective stripe, roundabout center grass
-  fillRange(1, 0.48, 0.56, '#f0f3f5');
-  fillRange(1, 0.56, 0.70, '#f3f5f7');
-  fillRange(1, 0.70, 0.75, '#e8edf0');
-  fillRange(1, 0.75, 1.0, '#4f7343');
-
-  // Col 2 (u≈0.16): primary driving lane asphalt
-  fillRange(2, 0.74, 1.0, '#31353c');
-
-  // Col 3 (u≈0.22): dark curb/trim, bridge pillar lower band, sign backing frame
-  fillRange(3, 0.74, 1.0, '#4c5058');
-
-  // Col 4 (u≈0.28): road lane markings & zebra crosswalk stripes
-  fillRange(4, 0.74, 1.0, '#e6e2d5');
-
-  // Col 11 (u≈0.72): highway sign panel (classic green)
-  fillRange(11, 0.48, 0.76, '#236b45');
-
-  // Col 13 (u≈0.84): safety red accent
-  fillRange(13, 0.48, 0.70, '#cc443d');
-
-  // Col 14 (u≈0.91): fallback muted park grass (barriers use dedicated material)
-  fillRange(14, 0.74, 1.0, '#556b47');
-
-  // Col 15 (u≈0.97): light concrete sidewalk/poles (v>0.74) & safety orange cones/barriers (v≈0.50..0.74)
-  fillRange(15, 0.48, 0.74, '#e86820');
-  fillRange(15, 0.74, 1.0, '#9fa19b');
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.flipY = false;
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.minFilter = THREE.NearestFilter;
-  tex.magFilter = THREE.NearestFilter;
-  tex.generateMipmaps = false;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-async function fetchCityGlb(baseUrl: string): Promise<ArrayBuffer> {
-  const manifest = await fetchJsonChecked<{parts?: string[]}>(`${baseUrl}city.manifest.json`);
-  const names = Array.isArray(manifest.parts) ? manifest.parts.filter(Boolean) : [];
+async function fetchCityBlobFromParts(baseUrl: string): Promise<Blob> {
+  const res = await fetch(`${baseUrl}parts.txt`);
+  if (!res.ok) {
+    throw new Error(`Не удалось загрузить parts.txt (${res.status})`);
+  }
+  const text = await res.text();
+  const names = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
   if (names.length === 0) {
-    throw new Error('Файл city.manifest.json не содержит список частей карты');
+    throw new Error('Файл parts.txt пуст — нет списка частей карты');
   }
 
-  // Parallel chunk download (batches of 3) to speed up loading without saturating mobile sockets
-  const chunks = new Array<Uint8Array>(names.length);
+  const buffers = new Array<ArrayBuffer>(names.length);
   const CONCURRENCY = 3;
   for (let start = 0; start < names.length; start += CONCURRENCY) {
     const batch = names.slice(start, start + CONCURRENCY);
     const loaded = await Promise.all(
       batch.map(async (name) => {
-        const res = await fetchBinaryChecked(`${baseUrl}${name}`);
-        return new Uint8Array(await res.arrayBuffer());
+        const partRes = await fetchBinaryChecked(`${baseUrl}${name}`);
+        return partRes.arrayBuffer();
       }),
     );
     for (let i = 0; i < loaded.length; i++) {
-      chunks[start + i] = loaded[i];
+      buffers[start + i] = loaded[i];
     }
   }
 
-  let totalBytes = 0;
-  for (let i = 0; i < chunks.length; i++) totalBytes += chunks[i].byteLength;
-  const merged = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    merged.set(chunks[i], offset);
-    offset += chunks[i].byteLength;
+  // Validate header from the first chunk before building the combined Blob
+  if (buffers[0] && buffers[0].byteLength >= 12) {
+    const head = new Uint8Array(buffers[0], 0, 4);
+    const magic = String.fromCharCode(head[0], head[1], head[2], head[3]);
+    if (magic !== 'glTF') {
+      assertValidGlbBuffer(buffers[0], `${baseUrl}${names[0]}`);
+    }
   }
-  const buffer = merged.buffer;
-  assertValidGlbBuffer(buffer, `${baseUrl}city.manifest.json`);
-  return buffer;
+  return new Blob(buffers, {type: 'model/gltf-binary'});
 }
 
 interface ChunkAccumulator {
@@ -961,24 +895,37 @@ interface ChunkAccumulator {
   hasUv: boolean;
 }
 
-interface RouteSegment {
-  mx: number;
-  mz: number;
-  dx: number;
-  dz: number;
+function getRootGroupName(obj: THREE.Object3D, root: THREE.Object3D): string {
+  let curr: THREE.Object3D | null = obj;
+  let last = obj.name || '';
+  while (curr && curr !== root) {
+    if (curr.name) last = curr.name;
+    curr = curr.parent;
+  }
+  return last;
 }
 
-const CITY_WATER_RE = /^(ocean__|Object865)/i;
-const CITY_GROUND_TILE_RE = /^(tile-low)/i;
-const CITY_BARRIER_RE = /-barrier($|_| )/i;
-const CITY_PILLAR_RE = /^(bridge-pillar)/i;
-const CITY_LIGHT_RE = /^(light-)/i;
-const CITY_SIGN_RE = /^(sign-)/i;
-const CITY_PROP_RE = /^(construction-)/i;
-const CITY_ROAD_RE = /^(road-(?!.*barrier))/i;
-const CITY_PRIMARY_ROAD_RE = /^(road-straight|road-bridge|road-roundabout)/i;
+function getMeshTag(
+  cls: ReturnType<typeof classifyMeshSurface>,
+  name: string,
+  matName: string,
+): string {
+  if (cls.isWater) return `CityWaterBlue_${name}`;
+  if (cls.isGroundPlane) return `ConcreteIsland_${name}`;
+  if (cls.isDecal) return 'BigCityDecal';
+  if (cls.isBarrier) return 'BigCityBarrier';
+  if (cls.isHubOrYard) return /^RoadYard$/i.test(matName) ? 'BigCityYard' : 'BigCityHub';
+  if (cls.isAnyRoad) return 'BigCityRoad';
+  if (cls.isCurb) return 'BigCityCurb';
+  if (cls.isSidewalk) return 'BigCitySidewalk';
+  return matName || name;
+}
 
-function classifyMeshSurface(name: string, matName: string): {
+function classifyMeshSurface(
+  name: string,
+  matName: string,
+  groupName: string,
+): {
   skipVisual: boolean;
   isWater: boolean;
   isDrivable: boolean;
@@ -988,152 +935,220 @@ function classifyMeshSurface(name: string, matName: string): {
   isDecal: boolean;
   isPrimaryRoad: boolean;
   isAnyRoad: boolean;
+  isHubOrYard: boolean;
+  isCurb: boolean;
+  isSidewalk: boolean;
   isRailing: boolean;
   isBarrier: boolean;
   isGroundTile: boolean;
   castShadowBase: boolean;
   receiveShadow: boolean;
   isObstacle: boolean;
+  renderOrder: number;
 } {
-  const m = matName.trim();
-  const n = name.trim();
+  // Strip obj2gltf "m0_" prefix so all Assetto Corsa & VBSP rules match cleanly
+  const m = matName.trim().replace(/^m\d+_/i, '');
+  const n = name.trim().replace(/^m\d+_/i, '');
+  const g = groupName.trim().replace(/^m\d+_/i, '');
 
-  if (CITY_WATER_RE.test(m)) {
-    return {
-      skipVisual: false,
-      isWater: true,
-      isDrivable: false,
-      surfaceType: 'terrain',
-      gripScale: 0.5,
-      isGroundPlane: false,
-      isDecal: false,
-      isPrimaryRoad: false,
-      isAnyRoad: false,
-      isRailing: false,
-      isBarrier: false,
-      isGroundTile: false,
-      castShadowBase: false,
-      receiveShadow: false,
-      isObstacle: false,
-    };
-  }
-
-  if (CITY_GROUND_TILE_RE.test(n)) {
-    return {
-      skipVisual: false,
-      isWater: false,
-      isDrivable: true,
-      surfaceType: 'terrain',
-      gripScale: 0.78,
-      isGroundPlane: false,
-      isDecal: false,
-      isPrimaryRoad: false,
-      isAnyRoad: false,
-      isRailing: false,
-      isBarrier: false,
-      isGroundTile: true,
-      castShadowBase: false,
-      receiveShadow: true,
-      isObstacle: false,
-    };
-  }
-
-  if (CITY_BARRIER_RE.test(n) && !CITY_PROP_RE.test(n)) {
-    return {
-      skipVisual: false,
-      isWater: false,
-      isDrivable: false,
-      surfaceType: 'terrain',
-      gripScale: 0.78,
-      isGroundPlane: false,
-      isDecal: false,
-      isPrimaryRoad: false,
-      isAnyRoad: false,
-      isRailing: false,
-      isBarrier: true,
-      isGroundTile: false,
-      castShadowBase: true,
-      receiveShadow: true,
-      isObstacle: true,
-    };
-  }
-
-  if (CITY_ROAD_RE.test(n)) {
-    return {
-      skipVisual: false,
-      isWater: false,
-      isDrivable: true,
-      surfaceType: 'asphalt',
-      gripScale: 1.0,
-      isGroundPlane: false,
-      isDecal: false,
-      isPrimaryRoad: CITY_PRIMARY_ROAD_RE.test(n),
-      isAnyRoad: true,
-      isRailing: false,
-      isBarrier: false,
-      isGroundTile: false,
-      castShadowBase: false,
-      receiveShadow: true,
-      isObstacle: false,
-    };
-  }
-
-  if (CITY_PILLAR_RE.test(n) || CITY_PROP_RE.test(n)) {
-    return {
-      skipVisual: false,
-      isWater: false,
-      isDrivable: false,
-      surfaceType: 'terrain',
-      gripScale: 0.78,
-      isGroundPlane: false,
-      isDecal: false,
-      isPrimaryRoad: false,
-      isAnyRoad: false,
-      isRailing: false,
-      isBarrier: false,
-      isGroundTile: false,
-      castShadowBase: true,
-      receiveShadow: true,
-      isObstacle: true,
-    };
-  }
-
-  if (CITY_LIGHT_RE.test(n) || CITY_SIGN_RE.test(n)) {
-    return {
-      skipVisual: false,
-      isWater: false,
-      isDrivable: false,
-      surfaceType: 'terrain',
-      gripScale: 0.78,
-      isGroundPlane: false,
-      isDecal: false,
-      isPrimaryRoad: false,
-      isAnyRoad: false,
-      isRailing: false,
-      isBarrier: false,
-      isGroundTile: false,
-      castShadowBase: true,
-      receiveShadow: true,
-      isObstacle: false,
-    };
-  }
-
-  return {
+  const base = {
     skipVisual: false,
     isWater: false,
     isDrivable: false,
-    surfaceType: 'terrain',
+    surfaceType: 'terrain' as DriveSurfaceType,
     gripScale: 0.78,
     isGroundPlane: false,
     isDecal: false,
     isPrimaryRoad: false,
     isAnyRoad: false,
+    isHubOrYard: false,
+    isCurb: false,
+    isSidewalk: false,
     isRailing: false,
     isBarrier: false,
     isGroundTile: false,
     castShadowBase: false,
     receiveShadow: true,
     isObstacle: false,
+    renderOrder: 0,
+  };
+
+  const lowerN = n.toLowerCase();
+  const lowerM = m.toLowerCase();
+
+  // Hide Assetto Corsa technical helpers & black backface duplicates
+  if (
+    /^ac_/i.test(n) ||
+    /^(ac_|__)/i.test(g) ||
+    /backface|invis|trigger|hotlap|time_gate|collision_only/i.test(n) ||
+    /^(black222|invisible|collision)$/i.test(m)
+  ) {
+    return {...base, skipVisual: true};
+  }
+
+  // Water bodies
+  if (/^(CityWaterBlue|ocean__|Object865)/i.test(m) || /water|river|lake|reka/i.test(n)) {
+    return {
+      ...base,
+      isWater: true,
+      gripScale: 0.5,
+      receiveShadow: false,
+      renderOrder: -2,
+    };
+  }
+
+  // Non-collision decorative props (Garry's Mod/AC nocol_ prefix & floating light sprites)
+  if (/^nocol_/i.test(n) || /^#?light_/i.test(n)) {
+    const isFoliageProp = /^alpha_/i.test(m) || /tree|leaf|foliage|bush|kust|hedgerow|hawthorn/i.test(lowerN);
+    return {
+      ...base,
+      isDrivable: false,
+      isObstacle: false,
+      castShadowBase: isFoliageProp,
+      isRailing: isFoliageProp,
+      receiveShadow: true,
+      renderOrder: 0,
+    };
+  }
+
+  // Alpha-cutout foliage / tree canopies (visual with leafy shadows, no wall snagging)
+  if (/^alpha_/i.test(m) || /tree|leaf|foliage|bush|kust|hedgerow|hawthorn/i.test(lowerN)) {
+    return {
+      ...base,
+      isDrivable: false,
+      isObstacle: false,
+      castShadowBase: true,
+      isRailing: true,
+      receiveShadow: true,
+      renderOrder: 0,
+    };
+  }
+
+  // Alpha-cutout rules already handled above
+
+  // Grass terrain (1GRASS_* & broken DDS grass material_3 / material_93)
+  if (
+    /^1?grass/i.test(n) ||
+    /^(material_3|material_93)$/i.test(m) ||
+    /grass|trav|lawn/i.test(lowerN)
+  ) {
+    return {
+      ...base,
+      isDrivable: true,
+      surfaceType: 'terrain',
+      gripScale: 0.72,
+      isGroundTile: true,
+      receiveShadow: true,
+      renderOrder: -1,
+    };
+  }
+
+  // Curbs (1KERB_*)
+  if (/^1?kerb|^curb|_curb$/i.test(n) || /^bord$/i.test(m)) {
+    return {
+      ...base,
+      isDrivable: true,
+      surfaceType: 'sidewalk',
+      gripScale: 0.88,
+      isCurb: true,
+      renderOrder: 0,
+    };
+  }
+
+  // Dedicated primary asphalt road sheets in russian_streets.glb (1ROAD_SUB0_1, SUB10.001)
+  if (
+    /^1ROAD_SUB0_1$/i.test(n) ||
+    /^1ROAD_SUB0_1ROAD_SUB0_SUB10\.001_1$/i.test(n) ||
+    /^material_1$/i.test(m) ||
+    (/^(Road|RoadDouble|Road1|Road2x|Road2x2|Road3)$/i.test(m) && !/yard/i.test(m))
+  ) {
+    return {
+      ...base,
+      isDrivable: true,
+      surfaceType: 'asphalt',
+      gripScale: 1.0,
+      isPrimaryRoad: true,
+      isAnyRoad: true,
+      isObstacle: false,
+      renderOrder: 0,
+    };
+  }
+
+  // Merged VBSP/AC road & world blocks (1ROAD_SUB0_*):
+  // Horizontal triangles act as drivable ground/asphalt; vertical triangles act as solid building walls!
+  if (/road|asphalt|street|lane|pavement|sidewalk/i.test(lowerN) || /asphalt|road/i.test(lowerM)) {
+    return {
+      ...base,
+      isDrivable: true,
+      surfaceType: 'asphalt',
+      gripScale: 0.96,
+      isAnyRoad: true,
+      isObstacle: true,
+      castShadowBase: true,
+      renderOrder: 0,
+    };
+  }
+
+  // Transparent crosswalk decals & painted lines
+  if (/^(decal1|DoubleWhiteLine|WhiteBayLine|BusStopBlue)$/i.test(m) || /crosswalk/i.test(lowerN)) {
+    return {
+      ...base,
+      isDecal: true,
+      surfaceType: 'asphalt',
+      gripScale: 1.0,
+      renderOrder: 2,
+    };
+  }
+
+  // Concrete ground plane
+  if (/^(IslandConcreteGround|FlatConcreteAsphaltBase)$/i.test(m) || /^ConcreteIsland/i.test(n)) {
+    return {
+      ...base,
+      isDrivable: true,
+      surfaceType: 'sidewalk',
+      gripScale: 0.88,
+      isGroundPlane: true,
+      isGroundTile: true,
+      renderOrder: -2,
+    };
+  }
+
+  // Glass windows (skip wall generation only if purely interior trim, keep solid otherwise)
+  if (/^(material_31|material_33|material_62)$/i.test(m)) {
+    return {
+      ...base,
+      isObstacle: true,
+      castShadowBase: false,
+      receiveShadow: true,
+      renderOrder: 0,
+    };
+  }
+
+  // Solid buildings, fences (1WALL_*, metzaborik), poles (stolb), parked cars (uaz, car005), benches, props
+  if (
+    /^1?wall/i.test(n) ||
+    /house|build|panel|brick|fence|zabor|stolb|pole|uaz|car00|balkon|garag|skame|bench|kiosk|shop|door|booth/i.test(
+      lowerN,
+    ) ||
+    /^vbsp_object/i.test(lowerN)
+  ) {
+    return {
+      ...base,
+      isDrivable: false,
+      isBarrier: true,
+      isObstacle: true,
+      castShadowBase: true,
+      receiveShadow: true,
+      renderOrder: 0,
+    };
+  }
+
+  // Any other visible static prop with height becomes a solid obstacle if vertical and casts shadows
+  return {
+    ...base,
+    isObstacle: !/laptop|lampa|lampochk/i.test(lowerM),
+    castShadowBase: true,
+    receiveShadow: true,
   };
 }
 
@@ -1169,7 +1184,7 @@ function buildThinWallBuilding(
 
 function emptyWorldModel(
   buildings: WorldBuilding[],
-  bounds = {minX: -650, minY: -650, maxX: 650, maxY: 650},
+  bounds = {minX: -800, minY: -600, maxX: 800, maxY: 600},
 ): WorldModel {
   return {
     bounds,
@@ -1189,10 +1204,480 @@ function emptyWorldModel(
   };
 }
 
+function createAsphaltPbr(maxAnisotropy: number): {
+  map: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+} {
+  const size = 512;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d')!;
+
+  const rc = document.createElement('canvas');
+  rc.width = rc.height = size;
+  const rctx = rc.getContext('2d')!;
+
+  // Base dark-grey Russian asphalt
+  ctx.fillStyle = '#36393e';
+  ctx.fillRect(0, 0, size, size);
+  rctx.fillStyle = '#d4d4d4'; // ~0.83 matte roughness
+  rctx.fillRect(0, 0, size, size);
+
+  let seed = 104729;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  // Subtle darker wheel-rut wear lanes
+  for (const lx of [size * 0.25, size * 0.75]) {
+    const grad = ctx.createLinearGradient(lx - 58, 0, lx + 58, 0);
+    grad.addColorStop(0, 'rgba(20,22,26,0)');
+    grad.addColorStop(0.5, 'rgba(18,20,24,0.28)');
+    grad.addColorStop(1, 'rgba(20,22,26,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(lx - 58, 0, 116, size);
+
+    const rgrad = rctx.createLinearGradient(lx - 58, 0, lx + 58, 0);
+    rgrad.addColorStop(0, 'rgba(150,150,150,0)');
+    rgrad.addColorStop(0.5, 'rgba(148,148,148,0.45)');
+    rgrad.addColorStop(1, 'rgba(150,150,150,0)');
+    rctx.fillStyle = rgrad;
+    rctx.fillRect(lx - 58, 0, 116, size);
+  }
+
+  // Fine mineral stone aggregate grain
+  for (let i = 0; i < 24000; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const w = 1 + (rand() > 0.75 ? 1 : 0);
+    const g = 34 + Math.floor(rand() * 58);
+    ctx.fillStyle = `rgba(${g},${g + 1},${g + 3},${0.16 + rand() * 0.28})`;
+    ctx.fillRect(x, y, w, w);
+    const rv = 185 + Math.floor(rand() * 60);
+    rctx.fillStyle = `rgba(${rv},${rv},${rv},0.3)`;
+    rctx.fillRect(x, y, w, w);
+  }
+
+  // Tar-sealed cracks (slightly glossier in roughnessMap)
+  ctx.lineCap = 'round';
+  rctx.lineCap = 'round';
+  for (let k = 0; k < 6; k++) {
+    let cx = rand() * size;
+    let cy = rand() * size;
+    let ang = rand() * Math.PI * 2;
+    ctx.strokeStyle = 'rgba(22,23,26,0.68)';
+    ctx.lineWidth = 1.1 + rand() * 1.2;
+    rctx.strokeStyle = 'rgba(95,95,95,0.75)';
+    rctx.lineWidth = 2.2;
+    ctx.beginPath();
+    rctx.beginPath();
+    ctx.moveTo(cx, cy);
+    rctx.moveTo(cx, cy);
+    for (let s = 0; s < 14; s++) {
+      ang += (rand() - 0.5) * 0.85;
+      cx += Math.cos(ang) * (8 + rand() * 12);
+      cy += Math.sin(ang) * (8 + rand() * 12);
+      ctx.lineTo(cx, cy);
+      rctx.lineTo(cx, cy);
+    }
+    ctx.stroke();
+    rctx.stroke();
+  }
+
+  // Subtle weathered white dashed centerline & faint yellow edge guide markings
+  ctx.fillStyle = 'rgba(224,224,218,0.58)';
+  ctx.fillRect(size * 0.5 - 5, 22, 10, 118);
+  ctx.fillRect(size * 0.5 - 5, 278, 10, 118);
+  ctx.fillStyle = 'rgba(218,186,92,0.42)';
+  ctx.fillRect(10, 0, 7, size);
+  ctx.fillRect(size - 17, 0, 7, size);
+
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.anisotropy = maxAnisotropy;
+
+  const roughnessMap = new THREE.CanvasTexture(rc);
+  roughnessMap.wrapS = roughnessMap.wrapT = THREE.RepeatWrapping;
+  roughnessMap.anisotropy = maxAnisotropy;
+
+  return {map, roughnessMap};
+}
+
+function createProceduralGrassTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#476135';
+  ctx.fillRect(0, 0, size, size);
+  let seed = 481516;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  // Soil / moss / dry grass mottled patches
+  for (let i = 0; i < 420; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 4 + rand() * 14;
+    const v = rand();
+    ctx.fillStyle =
+      v < 0.25
+        ? 'rgba(54,68,38,0.28)'
+        : v < 0.6
+          ? 'rgba(84,110,56,0.26)'
+          : v < 0.85
+            ? 'rgba(104,112,62,0.20)'
+            : 'rgba(68,58,40,0.18)';
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Fine grass blades
+  for (let i = 0; i < 8500; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const h = 2 + rand() * 5;
+    const tilt = (rand() - 0.5) * 3;
+    const v = rand();
+    ctx.strokeStyle =
+      v < 0.35
+        ? 'rgba(46,72,34,0.55)'
+        : v < 0.72
+          ? 'rgba(88,118,58,0.48)'
+          : 'rgba(124,132,74,0.40)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + tilt, y - h);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+function createProceduralConcreteTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#9c9991';
+  ctx.fillRect(0, 0, size, size);
+  let seed = 918273;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 6500; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const shade = 138 + Math.floor((rand() - 0.5) * 48);
+    ctx.fillStyle = `rgba(${shade},${shade - 2},${shade - 5},0.35)`;
+    ctx.fillRect(x, y, 2, 2);
+  }
+  // Paving / curb slab expansion seams
+  ctx.fillStyle = 'rgba(65,64,58,0.42)';
+  for (let p = 0; p < size; p += 64) {
+    ctx.fillRect(0, p, size, 2);
+    ctx.fillRect(p, 0, 2, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+function createBarkWoodTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#5c4b3c';
+  ctx.fillRect(0, 0, size, size);
+  let seed = 88217;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 380; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const w = 1 + rand() * 3.5;
+    const h = 14 + rand() * 48;
+    const v = rand();
+    ctx.fillStyle = v < 0.5 ? 'rgba(42,32,24,0.48)' : 'rgba(116,96,76,0.38)';
+    ctx.fillRect(x, y, w, h);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+function createProceduralFoliageTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+  let seed = 733199;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  // Subtle twigs underneath leaf clusters
+  ctx.strokeStyle = '#3f3224';
+  ctx.lineWidth = 2.5;
+  for (let t = 0; t < 10; t++) {
+    const x = 35 + rand() * (size - 70);
+    const y = 35 + rand() * (size - 70);
+    const ang = rand() * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + Math.cos(ang) * 42, y + Math.sin(ang) * 42);
+    ctx.stroke();
+  }
+  const palette = ['#2f5224', '#3f672d', '#4f7a38', '#26441d', '#628a40', '#547334'];
+  for (let i = 0; i < 240; i++) {
+    const cx = 18 + rand() * (size - 36);
+    const cy = 18 + rand() * (size - 36);
+    const rx = 7 + rand() * 12;
+    const ry = 4 + rand() * 8;
+    const ang = rand() * Math.PI * 2;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(ang);
+    ctx.fillStyle = palette[Math.floor(rand() * palette.length)];
+    ctx.beginPath();
+    ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+function createProceduralLatticeTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+  ctx.strokeStyle = '#6f797f';
+  ctx.lineWidth = 4;
+  for (let i = -size; i <= size * 2; i += 24) {
+    ctx.beginPath();
+    ctx.moveTo(i, 0);
+    ctx.lineTo(i + size, size);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(i + size, 0);
+    ctx.lineTo(i, size);
+    ctx.stroke();
+  }
+  ctx.lineWidth = 6;
+  ctx.strokeRect(2, 2, size - 4, size - 4);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.anisotropy = maxAnisotropy;
+  return tex;
+}
+
+interface BuildingFacadePbr {
+  map: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+}
+
+function createBuildingFacadePbr(
+  variant: 0 | 1 | 2 | 3,
+  maxAnisotropy: number,
+): BuildingFacadePbr {
+  const size = 512;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d')!;
+
+  const rc = document.createElement('canvas');
+  rc.width = rc.height = size;
+  const rctx = rc.getContext('2d')!;
+
+  const baseColors = ['#9c9a92', '#b0a28d', '#8e5b49', '#8c969e'];
+  ctx.fillStyle = baseColors[variant];
+  ctx.fillRect(0, 0, size, size);
+  rctx.fillStyle = '#e6e6e6'; // ~0.90 matte concrete/brick
+  rctx.fillRect(0, 0, size, size);
+
+  let seed = 4100 + variant * 997;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  if (variant === 2) {
+    // Authentic Russian staggered terracotta brick courses
+    const bh = 12;
+    const bw = 28;
+    for (let y = 0; y < size; y += bh) {
+      const off = (Math.floor(y / bh) % 2) * (bw / 2);
+      for (let x = -bw; x < size + bw; x += bw) {
+        const d = Math.floor((rand() - 0.5) * 32);
+        ctx.fillStyle = `rgb(${142 + d},${91 + Math.floor(d * 0.7)},${73 + Math.floor(d * 0.6)})`;
+        ctx.fillRect(x + off + 1, y + 1, bw - 2, bh - 2);
+      }
+      ctx.fillStyle = 'rgba(182,175,164,0.28)';
+      ctx.fillRect(0, y, size, 1);
+    }
+  } else {
+    // Precast Soviet concrete panel plaster grain + subtle vertical grime
+    for (let i = 0; i < 14000; i++) {
+      const x = rand() * size;
+      const y = rand() * size;
+      const shade = variant === 0 ? 155 : variant === 1 ? 175 : 145;
+      const d = Math.floor((rand() - 0.5) * 38);
+      ctx.fillStyle = `rgba(${shade + d},${shade + d - 3},${shade + d - 7},0.28)`;
+      ctx.fillRect(x, y, 2, 2);
+    }
+    // Panel seam joints (4 cols x 4 floors)
+    ctx.fillStyle = 'rgba(52,50,46,0.42)';
+    for (let p = 0; p < size; p += 128) {
+      ctx.fillRect(0, p, size, 3);
+      ctx.fillRect(p, 0, 3, size);
+      const wg = ctx.createLinearGradient(0, p + 3, 0, p + 22);
+      wg.addColorStop(0, 'rgba(42,40,36,0.24)');
+      wg.addColorStop(1, 'rgba(42,40,36,0)');
+      ctx.fillStyle = wg;
+      ctx.fillRect(0, p + 3, size, 19);
+      ctx.fillStyle = 'rgba(52,50,46,0.42)';
+    }
+  }
+
+  // Rows of recessed Russian apartment windows & balconies
+  const cols = 4;
+  const rows = 4;
+  const cellW = size / cols;
+  const cellH = size / rows;
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const cx = col * cellW;
+      const cy = row * cellH;
+      const isBalcony = variant !== 2 && (col === 1 || (variant === 0 && col === 3)) && rand() > 0.25;
+
+      // Window opening
+      const wx = cx + 26;
+      const wy = cy + 28;
+      const ww = cellW - 52;
+      const wh = cellH - 58;
+
+      // Concrete lintel / recess shadow
+      ctx.fillStyle = 'rgba(42,40,38,0.45)';
+      ctx.fillRect(wx - 4, wy - 4, ww + 8, wh + 8);
+
+      // White / weathered frame
+      ctx.fillStyle = variant === 2 ? '#e0ddd4' : '#d2d0c8';
+      ctx.fillRect(wx, wy, ww, wh);
+
+      // Glossy glass pane (low roughness in roughnessMap)
+      const lit = rand() > 0.72;
+      const glassGrad = ctx.createLinearGradient(wx, wy, wx + ww, wy + wh);
+      if (lit) {
+        glassGrad.addColorStop(0, '#6e6a56');
+        glassGrad.addColorStop(1, '#4c5258');
+      } else {
+        glassGrad.addColorStop(0, '#2a3d4f');
+        glassGrad.addColorStop(0.55, '#3b5267');
+        glassGrad.addColorStop(1, '#1e2c3a');
+      }
+      ctx.fillStyle = glassGrad;
+      ctx.fillRect(wx + 5, wy + 5, ww - 10, wh - 10);
+
+      // Subtle curtains / blinds hint
+      if (rand() > 0.45) {
+        ctx.fillStyle = 'rgba(205,198,184,0.22)';
+        ctx.fillRect(wx + 5, wy + 5, (ww - 10) * 0.3, wh - 10);
+      }
+
+      // Smooth reflective glass in roughnessMap
+      rctx.fillStyle = '#363636'; // ~0.21 roughness
+      rctx.fillRect(wx + 5, wy + 5, ww - 10, wh - 10);
+
+      // Window mullions (T-shape typical for khrushchyovka)
+      ctx.fillStyle = '#d0cec6';
+      ctx.fillRect(wx + ww * 0.5 - 2, wy, 4, wh);
+      ctx.fillRect(wx, wy + wh * 0.36, ww, 4);
+
+      // Concrete window sill
+      ctx.fillStyle = '#bab6ac';
+      ctx.fillRect(wx - 6, wy + wh, ww + 12, 7);
+
+      // Balcony slab & guardrail bar
+      if (isBalcony) {
+        ctx.fillStyle = variant === 1 ? '#a49885' : '#8d8c85';
+        ctx.fillRect(cx + 10, cy + cellH - 36, cellW - 20, 30);
+        ctx.fillStyle = 'rgba(40,38,34,0.45)';
+        ctx.fillRect(cx + 10, cy + cellH - 6, cellW - 20, 6);
+        ctx.fillStyle = '#53585c';
+        ctx.fillRect(cx + 10, cy + cellH - 42, cellW - 20, 4);
+        ctx.fillStyle = 'rgba(220,220,220,0.9)';
+        rctx.fillStyle = '#e6e6e6';
+        rctx.fillRect(cx + 10, cy + cellH - 42, cellW - 20, 42);
+      }
+    }
+  }
+
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.anisotropy = maxAnisotropy;
+
+  const roughnessMap = new THREE.CanvasTexture(rc);
+  roughnessMap.wrapS = roughnessMap.wrapT = THREE.RepeatWrapping;
+  roughnessMap.anisotropy = maxAnisotropy;
+
+  return {map, roughnessMap};
+}
+
+function hasWorkingTextureImage(tex: THREE.Texture | null | undefined): boolean {
+  if (!tex || !tex.image) return false;
+  const img = tex.image as {width?: number; height?: number; naturalWidth?: number; naturalHeight?: number};
+  const w = typeof img.naturalWidth === 'number' ? img.naturalWidth : img.width;
+  const h = typeof img.naturalHeight === 'number' ? img.naturalHeight : img.height;
+  // Reject 1x1 / 2x2 / 324B solid stub placeholders embedded during AC -> OBJ -> GLB export
+  if (typeof w === 'number' && typeof h === 'number') {
+    return w > 4 && h > 4;
+  }
+  if (typeof w === 'number') return w > 4;
+  return true;
+}
+
 /**
- * Loads big_city_72.glb as a spatially chunked, shadow- and draw-call-optimized
- * 3D city scene with procedural Kenney colormap materials, solid barrier collisions,
- * continuous countryside horizon, and right-lane straight-road spawning.
+ * Loads uncompressed russian_streets (map.part00..02 from parts.txt) into a Blob via GLTFLoader:
+ *  - No DRACOLoader needed
+ *  - Automatic cleanup of AC_* helpers and *BACKFACE* duplicates
+ *  - Full procedural HTML5 Canvas PBR textures (asphalt+markings+roughnessMap, 4 Russian facades,
+ *    grass, concrete slabs, bark/wood, leafy foliage cutout with alphaTest 0.4, lattice)
+ *  - Soft shadows (castShadow + receiveShadow on buildings, poles, trees, parked cars; receiveShadow on road)
+ *  - Solid wall/obstacle collisions + sloped road surface physics + flat asphalt auto-spawn
  */
 export async function loadGlbCityVisual(
   maxAnisotropy: number,
@@ -1201,19 +1686,16 @@ export async function loadGlbCityVisual(
   const isSoftwareGl = options.isSoftwareGl ?? false;
   const appBase = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
   const cityBaseUrl = `${appBase}models/city/`;
-  const buffer = await fetchCityGlb(cityBaseUrl);
 
+  const blob = await fetchCityBlobFromParts(cityBaseUrl);
+  const blobUrl = URL.createObjectURL(blob);
   const loader = new GLTFLoader();
-  let dracoLoader: DRACOLoader | null = null;
-  if (glbNeedsDraco(buffer)) {
-    dracoLoader = new DRACOLoader();
-    dracoLoader.setDecoderPath(`${appBase}draco/`);
-    loader.setDRACOLoader(dracoLoader);
+  let gltf;
+  try {
+    gltf = await loader.loadAsync(blobUrl);
+  } finally {
+    URL.revokeObjectURL(blobUrl);
   }
-
-  const gltf = await loader
-    .parseAsync(buffer, cityBaseUrl)
-    .finally(() => dracoLoader?.dispose());
 
   const rawCity = gltf.scene;
   rawCity.scale.setScalar(CITY_MODEL_SCALE);
@@ -1227,25 +1709,122 @@ export async function loadGlbCityVisual(
   const _triNorm = new THREE.Vector3();
   const _normalMat = new THREE.Matrix3();
 
-  // Pass 1: Compute tight bounds and measure dominant ground-level road deck Y.
+  const sanitizeMeshGeometry = (geo: THREE.BufferGeometry): boolean => {
+    const pos = geo.getAttribute('position');
+    if (!pos || pos.count === 0) return false;
+
+    const validVert = new Uint8Array(pos.count);
+    let hasBadPos = false;
+    let firstValidIdx = -1;
+    for (let i = 0; i < pos.count; i++) {
+      const ok =
+        Number.isFinite(pos.getX(i)) &&
+        Number.isFinite(pos.getY(i)) &&
+        Number.isFinite(pos.getZ(i));
+      validVert[i] = ok ? 1 : 0;
+      if (ok && firstValidIdx === -1) firstValidIdx = i;
+      if (!ok) hasBadPos = true;
+    }
+    if (firstValidIdx === -1) return false;
+
+    if (hasBadPos) {
+      const idx = geo.getIndex();
+      const count = idx ? idx.count : pos.count;
+      const cleanIdx: number[] = [];
+      for (let i = 0; i + 2 < count; i += 3) {
+        const ia = idx ? idx.getX(i) : i;
+        const ib = idx ? idx.getX(i + 1) : i + 1;
+        const ic = idx ? idx.getX(i + 2) : i + 2;
+        if (validVert[ia] && validVert[ib] && validVert[ic]) {
+          cleanIdx.push(ia, ib, ic);
+        }
+      }
+      if (cleanIdx.length === 0) return false;
+      geo.setIndex(cleanIdx);
+
+      // Replace unreferenced bad vertex positions with a valid on-mesh vertex so Three.js computeBoundingBox stays exact & NaN-free
+      const fx = pos.getX(firstValidIdx);
+      const fy = pos.getY(firstValidIdx);
+      const fz = pos.getZ(firstValidIdx);
+      for (let i = 0; i < pos.count; i++) {
+        if (!validVert[i]) pos.setXYZ(i, fx, fy, fz);
+      }
+      pos.needsUpdate = true;
+    }
+
+    const uv = geo.getAttribute('uv');
+    if (uv) {
+      let hasBadUv = false;
+      for (let i = 0; i < uv.count; i++) {
+        if (!Number.isFinite(uv.getX(i)) || !Number.isFinite(uv.getY(i))) {
+          uv.setXY(i, 0, 0);
+          hasBadUv = true;
+        }
+      }
+      if (hasBadUv) uv.needsUpdate = true;
+    }
+
+    const norm = geo.getAttribute('normal');
+    if (norm) {
+      let hasBadNorm = false;
+      for (let i = 0; i < norm.count; i++) {
+        if (
+          !Number.isFinite(norm.getX(i)) ||
+          !Number.isFinite(norm.getY(i)) ||
+          !Number.isFinite(norm.getZ(i))
+        ) {
+          norm.setXYZ(i, 0, 1, 0);
+          hasBadNorm = true;
+        }
+      }
+      if (hasBadNorm) norm.needsUpdate = true;
+    }
+
+    return true;
+  };
+
+  const isBoxFinite = (box: THREE.Box3): boolean =>
+    !box.isEmpty() &&
+    Number.isFinite(box.min.x) &&
+    Number.isFinite(box.min.y) &&
+    Number.isFinite(box.min.z) &&
+    Number.isFinite(box.max.x) &&
+    Number.isFinite(box.max.y) &&
+    Number.isFinite(box.max.z);
+
+  // Pass 1: Compute tight world bounds and measure exact asphalt road deck Y (0.045 m in big_city_russian.glb).
   const bounds = new THREE.Box3();
   const roadYBins = new Map<number, number>();
-  const rawRouteSegments: RouteSegment[] = [];
+  const validMeshes = new Set<THREE.Mesh>();
 
   rawCity.traverse((obj) => {
     if (!(obj instanceof THREE.Mesh)) return;
     const geo = obj.geometry as THREE.BufferGeometry;
+    if (!sanitizeMeshGeometry(geo)) return;
+    validMeshes.add(obj);
+
     const pos = geo.getAttribute('position');
-    if (!pos) return;
     const idx = geo.getIndex();
     const count = idx ? idx.count : pos.count;
 
     geo.computeBoundingBox();
-    if (geo.boundingBox) {
-      bounds.union(geo.boundingBox.clone().applyMatrix4(obj.matrixWorld));
+    if (geo.boundingBox && isBoxFinite(geo.boundingBox)) {
+      const worldBox = geo.boundingBox.clone().applyMatrix4(obj.matrixWorld);
+      if (isBoxFinite(worldBox)) {
+        bounds.union(worldBox);
+      }
     }
 
-    if (!CITY_ROAD_RE.test(obj.name)) return;
+    const rawMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+    const matName = (rawMat?.name || '').trim();
+    const groupName = getRootGroupName(obj, rawCity);
+    const cls = classifyMeshSurface(obj.name, matName, groupName);
+    if (cls.skipVisual) {
+      obj.visible = false;
+      validMeshes.delete(obj);
+      return;
+    }
+    if (!cls.isAnyRoad) return;
 
     for (let i = 0; i + 2 < count; i += 3) {
       _a.fromBufferAttribute(pos, idx ? idx.getX(i) : i).applyMatrix4(obj.matrixWorld);
@@ -1255,81 +1834,68 @@ export async function loadGlbCityVisual(
       _ac.subVectors(_c, _a);
       _triNorm.crossVectors(_ab, _ac);
       const len = _triNorm.length();
-      if (len < 1e-3) continue;
+      if (!Number.isFinite(len) || len < 1e-4) continue;
       if (_triNorm.y / len > 0.96) {
         const cy = (_a.y + _b.y + _c.y) / 3;
-        // Bucket at 0.05 m precision so 0.10 m road deck and 0.20 m sidewalk remain distinct
-        const bin = Math.round(cy * 20);
+        if (!Number.isFinite(cy)) continue;
+        // 0.01 m bin precision keeps road asphalt (0.045) distinct from curb (0.025) & sidewalk (0.010)
+        const bin = Math.round(cy * 100);
         roadYBins.set(bin, (roadYBins.get(bin) ?? 0) + 1);
       }
     }
   });
 
-  if (bounds.isEmpty()) {
-    throw new Error('3D-карта города не содержит геометрии');
+  if (!isBoxFinite(bounds)) {
+    throw new Error('3D-карта города не содержит корректной геометрии');
   }
   const center = bounds.getCenter(new THREE.Vector3());
 
   let groundRoadY = bounds.min.y;
   let bestBinCount = -1;
   roadYBins.forEach((cnt, bin) => {
-    const y = bin / 20;
-    if (y > bounds.min.y + 1.5) return;
+    const y = bin / 100;
     if (cnt > bestBinCount) {
       bestBinCount = cnt;
       groundRoadY = y;
     }
   });
+  if (!Number.isFinite(groundRoadY)) groundRoadY = bounds.min.y;
 
-  const offsetX = -center.x;
+  const offsetX = Number.isFinite(center.x) ? -center.x : 0;
   const offsetY = -groundRoadY;
-  const offsetZ = -center.z;
-
-  const routeSegments: RouteSegment[] = rawRouteSegments.map((s) => ({
-    mx: s.mx + offsetX,
-    mz: s.mz + offsetZ,
-    dx: s.dx,
-    dz: s.dz,
-  }));
+  const offsetZ = Number.isFinite(center.z) ? -center.z : 0;
 
   const worldMinX = bounds.min.x + offsetX;
   const worldMaxX = bounds.max.x + offsetX;
   const worldMinZ = bounds.min.z + offsetZ;
   const worldMaxZ = bounds.max.z + offsetZ;
 
-  // Build crisp procedural Kenney colormap + dedicated barrier/grass materials
-  const colormapTex = createKenneyColormapTexture();
-  const roadPaletteMat = new THREE.MeshStandardMaterial({
-    name: 'BigCityPalette',
-    map: colormapTex,
-    roughness: 0.86,
-    metalness: 0.04,
-    envMapIntensity: 0.28,
-    side: THREE.DoubleSide,
-  });
-  const barrierMat = new THREE.MeshStandardMaterial({
-    name: 'BigCityBarrier',
-    color: 0xb6bac0,
-    roughness: 0.78,
-    metalness: 0.14,
-    envMapIntensity: 0.35,
-    side: THREE.DoubleSide,
-  });
-  const grassTileMat = new THREE.MeshStandardMaterial({
-    name: 'BigCityGrass',
-    color: 0x566c48,
-    roughness: 0.94,
-    metalness: 0.0,
-    envMapIntensity: 0.18,
-    side: THREE.DoubleSide,
-  });
-
-  const seenMaterials = new Set<THREE.Material>([roadPaletteMat, barrierMat, grassTileMat]);
+  const seenMaterials = new Set<THREE.Material>();
   const matIdMap = new Map<THREE.Material, number>();
   let nextMatId = 1;
-  const targetAnisotropy = Math.min(isSoftwareGl ? 1 : 8, maxAnisotropy);
+  const targetAnisotropy = Math.min(isSoftwareGl ? 1 : 4, maxAnisotropy);
+  const asphaltPbr = createAsphaltPbr(targetAnisotropy);
+  const fallbackAsphaltTex = asphaltPbr.map;
+  const fallbackGrassTex = createProceduralGrassTexture(targetAnisotropy);
+  const fallbackConcreteTex = createProceduralConcreteTexture(targetAnisotropy);
+  const fallbackBarkTex = createBarkWoodTexture(targetAnisotropy);
+  const fallbackFoliageTex = createProceduralFoliageTexture(targetAnisotropy);
+  const fallbackLatticeTex = createProceduralLatticeTexture(targetAnisotropy);
+  const facadePbrs: BuildingFacadePbr[] = [
+    createBuildingFacadePbr(0, targetAnisotropy),
+    createBuildingFacadePbr(1, targetAnisotropy),
+    createBuildingFacadePbr(2, targetAnisotropy),
+    createBuildingFacadePbr(3, targetAnisotropy),
+  ];
 
-  const getMatId = (mat: THREE.Material) => {
+  const carPalette = [0x515f45, 0x4f687d, 0x8a8d8f, 0x7a423e, 0xa29980];
+  const foliageTints = [0xd4dfc2, 0xe2e8ce, 0xc4d4b4, 0xd8e2be];
+
+  const getMatId = (
+    mat: THREE.Material,
+    cls: ReturnType<typeof classifyMeshSurface>,
+    meshName: string,
+  ) => {
     let id = matIdMap.get(mat);
     if (!id) {
       id = nextMatId++;
@@ -1338,18 +1904,205 @@ export async function loadGlbCityVisual(
     if (!seenMaterials.has(mat)) {
       seenMaterials.add(mat);
       const std = mat as THREE.MeshStandardMaterial;
-      if (std.map) {
+      // Strip obj2gltf "m0_" prefix for clean pattern matching
+      const mName = (std.name || '').trim().replace(/^m\d+_/i, '');
+      const cleanMeshName = meshName.replace(/^m\d+_/i, '');
+      const lowerM = mName.toLowerCase();
+      const lowerN = cleanMeshName.toLowerCase();
+      const combined = `${lowerM} ${lowerN}`;
+
+      const isBrokenDdsGrass = /^(material_3|material_93)$/i.test(mName);
+      const isBrokenDdsGlass = /^(material_31|material_33|material_62)$/i.test(mName);
+      const isWindowMat = isBrokenDdsGlass || /glass|window|okn/i.test(combined);
+      const isLatticeAlpha =
+        /^alpha_material_(126|95)$/i.test(mName) || /vishka|lep_|pylon|setka|chainlink/i.test(combined);
+      const isFoliageMat =
+        !isLatticeAlpha &&
+        (/^alpha_/i.test(mName) ||
+          /hedgerow|largebush|nature_kust|hawthorn|leaf|foliage|bush|kust/i.test(combined));
+      const isBarkOrWoodMat =
+        /^material_114$/i.test(mName) || /ash_tree_cluster|benchoutdoor|trunk|bark|wood/i.test(combined);
+      const isGrassMat = isBrokenDdsGrass || /^1?grass/i.test(lowerN) || /grass|trav|lawn/i.test(combined);
+      const isCurbMat =
+        cls.isCurb || /^material_(2|128)$/i.test(mName) || /kerb|curb|barrier/i.test(combined);
+      const isRoadMat =
+        cls.isPrimaryRoad || /^material_1$/i.test(mName) || /^1road_sub0_1$/i.test(lowerN);
+      const isMetalFenceMat =
+        /^material_115$/i.test(mName) || /metzabor|fence|zabor/i.test(combined);
+      const isPoleMat =
+        /^material_(124|125)$/i.test(mName) || /stolb|pole/i.test(combined);
+      const isParkedCarMat = /uaz|car00|78rus/i.test(combined);
+      const isLampMat = /lampa|lampochk|lights/i.test(lowerM);
+      const isHorizonWall = /^1wall_006/i.test(lowerN) || /^material_48$/i.test(mName);
+
+      // Strip any 1x1 / 2x2 / tiny stub maps so placeholders never tint materials solid blue
+      if (!hasWorkingTextureImage(std.normalMap)) std.normalMap = null;
+      if (!hasWorkingTextureImage(std.roughnessMap)) std.roughnessMap = null;
+      if (!hasWorkingTextureImage(std.metalnessMap)) std.metalnessMap = null;
+      if (!hasWorkingTextureImage(std.emissiveMap)) std.emissiveMap = null;
+
+      const hasValidMap =
+        !isBrokenDdsGrass && !isBrokenDdsGlass && hasWorkingTextureImage(std.map);
+
+      if (hasValidMap && std.map) {
         std.map.colorSpace = THREE.SRGBColorSpace;
         std.map.anisotropy = targetAnisotropy;
         std.map.generateMipmaps = true;
         std.map.minFilter = THREE.LinearMipmapLinearFilter;
         std.map.magFilter = THREE.LinearFilter;
+        if (cls.isDecal || /^decal1$/i.test(mName)) {
+          std.map.wrapS = THREE.ClampToEdgeWrapping;
+          std.map.wrapT = THREE.ClampToEdgeWrapping;
+        }
         std.map.needsUpdate = true;
       }
-      if (std.color) std.color.multiplyScalar(0.88);
-      std.roughness = 0.9;
-      std.metalness = 0.0;
-      std.envMapIntensity = 0.28;
+
+      if (!hasValidMap) {
+        std.map = null;
+        std.roughnessMap = null;
+        if (isWindowMat) {
+          std.color.setHex(0x3a5469);
+          std.roughness = 0.14;
+          std.metalness = 0.68;
+          std.envMapIntensity = 0.9;
+          std.side = THREE.DoubleSide;
+        } else if (isLampMat) {
+          std.color.setHex(0xf2e2ba);
+          std.emissive = new THREE.Color(0xffe0a3);
+          std.emissiveIntensity = 0.6;
+          std.roughness = 0.36;
+          std.metalness = 0.08;
+          std.side = THREE.DoubleSide;
+        } else if (isLatticeAlpha) {
+          std.map = fallbackLatticeTex;
+          std.color.setHex(0x758087);
+          std.alphaTest = 0.4;
+          std.transparent = false;
+          std.depthWrite = true;
+          std.roughness = 0.48;
+          std.metalness = 0.62;
+          std.envMapIntensity = 0.48;
+          std.side = THREE.DoubleSide;
+        } else if (isFoliageMat) {
+          std.map = fallbackFoliageTex;
+          std.color.setHex(foliageTints[id % foliageTints.length]);
+          std.alphaTest = 0.4;
+          std.transparent = false;
+          std.depthWrite = true;
+          std.roughness = 0.88;
+          std.metalness = 0.0;
+          std.envMapIntensity = 0.2;
+          std.side = THREE.DoubleSide;
+        } else if (isBarkOrWoodMat) {
+          std.map = fallbackBarkTex;
+          std.color.setHex(0xffffff);
+          std.roughness = 0.94;
+          std.metalness = 0.0;
+          std.envMapIntensity = 0.14;
+          std.side = THREE.DoubleSide;
+        } else if (isGrassMat) {
+          std.map = fallbackGrassTex;
+          std.color.setHex(0xe8efe0);
+          std.roughness = 0.95;
+          std.metalness = 0.0;
+          std.envMapIntensity = 0.14;
+          std.side = THREE.DoubleSide;
+        } else if (isRoadMat) {
+          std.map = asphaltPbr.map;
+          std.roughnessMap = asphaltPbr.roughnessMap;
+          std.color.setHex(0xc8ccd2);
+          std.roughness = 1.0;
+          std.metalness = 0.03;
+          std.envMapIntensity = 0.22;
+          std.side = THREE.DoubleSide;
+          std.polygonOffset = true;
+          std.polygonOffsetFactor = -1;
+          std.polygonOffsetUnits = -2;
+        } else if (isCurbMat) {
+          std.map = fallbackConcreteTex;
+          std.color.setHex(0xb8b5ad);
+          std.roughness = 0.9;
+          std.metalness = 0.0;
+          std.envMapIntensity = 0.18;
+          std.side = THREE.DoubleSide;
+        } else if (isParkedCarMat) {
+          std.color.setHex(carPalette[id % carPalette.length]);
+          std.roughness = 0.34;
+          std.metalness = 0.42;
+          std.envMapIntensity = 0.72;
+          std.side = THREE.DoubleSide;
+        } else if (isMetalFenceMat) {
+          std.color.setHex(0x4a5952);
+          std.roughness = 0.54;
+          std.metalness = 0.56;
+          std.envMapIntensity = 0.42;
+          std.side = THREE.DoubleSide;
+        } else if (isPoleMat) {
+          std.color.setHex(0x646a70);
+          std.roughness = 0.62;
+          std.metalness = 0.44;
+          std.envMapIntensity = 0.34;
+          std.side = THREE.DoubleSide;
+        } else if (isHorizonWall) {
+          std.map = fallbackConcreteTex;
+          std.color.setHex(0x9b9a92);
+          std.roughness = 0.92;
+          std.metalness = 0.0;
+          std.envMapIntensity = 0.16;
+          std.side = THREE.DoubleSide;
+        } else if (/balkon/i.test(combined)) {
+          std.map = fallbackConcreteTex;
+          std.color.setHex(0xc4c0b7);
+          std.roughness = 0.88;
+          std.metalness = 0.0;
+          std.envMapIntensity = 0.22;
+          std.side = THREE.DoubleSide;
+        } else {
+          // Soviet/Russian apartment buildings: 4 detailed panel & brick facade textures with windows & balconies
+          const fp = facadePbrs[id % facadePbrs.length];
+          std.map = fp.map;
+          std.roughnessMap = fp.roughnessMap;
+          std.color.setHex(0xffffff);
+          std.roughness = 1.0;
+          std.metalness = 0.05;
+          std.envMapIntensity = 0.32;
+          std.side = THREE.DoubleSide;
+        }
+      } else if (/^alpha_/i.test(mName)) {
+        std.alphaTest = 0.4;
+        std.transparent = false;
+        std.depthWrite = true;
+        std.roughness = 0.88;
+        std.metalness = 0.0;
+        std.envMapIntensity = 0.2;
+        std.side = THREE.DoubleSide;
+      } else if (isLampMat) {
+        std.emissive = new THREE.Color(0xffe2aa);
+        std.emissiveIntensity = 0.65;
+        std.roughness = 0.4;
+        std.metalness = 0.1;
+        std.side = THREE.DoubleSide;
+      } else if (cls.isWater || /^CityWaterBlue$/i.test(mName)) {
+        std.roughness = 0.22;
+        std.metalness = 0.18;
+        std.envMapIntensity = 0.65;
+        std.side = THREE.DoubleSide;
+      } else if (cls.isPrimaryRoad) {
+        std.color.setHex(0xe8e8ea);
+        std.roughness = 0.9;
+        std.metalness = 0.02;
+        std.envMapIntensity = 0.18;
+        std.side = THREE.DoubleSide;
+        std.polygonOffset = true;
+        std.polygonOffsetFactor = -1;
+        std.polygonOffsetUnits = -2;
+      } else {
+        std.color.multiplyScalar(0.95);
+        std.roughness = 0.88;
+        std.metalness = 0.02;
+        std.envMapIntensity = 0.24;
+        std.side = THREE.DoubleSide;
+      }
       std.needsUpdate = true;
     }
     return id;
@@ -1357,26 +2110,26 @@ export async function loadGlbCityVisual(
 
   // Pass 2: Extract spatial chunks + drivable physics triangles + solid walls + spawn candidates
   const group = new THREE.Group();
-  group.name = 'BigCity72';
+  group.name = 'RussianStreetsCity';
 
-  // Continuous countryside ground backdrop out to the horizon fog (below road/tile bottoms)
-  const groundSpan = Math.max(worldMaxX - worldMinX, worldMaxZ - worldMinZ) + 2600;
+  // Horizon backdrop below the neighborhood so edges blend cleanly into daylight fog
+  const groundSpan = Math.max(worldMaxX - worldMinX, worldMaxZ - worldMinZ) + 2800;
   const groundGeo = new THREE.PlaneGeometry(groundSpan, groundSpan);
   groundGeo.rotateX(-Math.PI / 2);
   const groundBackdrop = new THREE.Mesh(
     groundGeo,
     new THREE.MeshStandardMaterial({
-      color: 0x4c603f,
+      color: 0x55604d,
       roughness: 0.96,
       metalness: 0.0,
-      envMapIntensity: 0.14,
+      envMapIntensity: 0.12,
     }),
   );
   groundBackdrop.name = 'CityGroundBackdrop';
-  groundBackdrop.position.set(0, -groundRoadY - 0.15, 0);
+  groundBackdrop.position.set(0, bounds.min.y + offsetY - 0.8, 0);
   groundBackdrop.receiveShadow = true;
   groundBackdrop.castShadow = false;
-  groundBackdrop.renderOrder = -2;
+  groundBackdrop.renderOrder = -4;
   groundBackdrop.frustumCulled = false;
   groundBackdrop.matrixAutoUpdate = false;
   groundBackdrop.updateMatrix();
@@ -1386,6 +2139,20 @@ export async function loadGlbCityVisual(
   const surfaceTriangles: SurfaceTriangle[] = [];
   const wallBuildings: WorldBuilding[] = [];
   const seenWallKeys = new Set<string>();
+  const noSpawnBoxes: Array<{minX: number; maxX: number; minZ: number; maxZ: number}> = [];
+  const straightSegments: Array<{
+    minX: number;
+    maxX: number;
+    minZ: number;
+    maxZ: number;
+    cx: number;
+    cz: number;
+    cy: number;
+    dx: number;
+    dz: number;
+    width: number;
+    length: number;
+  }> = [];
   const spawnCandidates: Array<{
     cx: number;
     cz: number;
@@ -1395,38 +2162,28 @@ export async function loadGlbCityVisual(
     dirX: number;
     dirZ: number;
   }> = [];
-  const straightTiles: Array<{cx: number; cz: number; cy: number; dx: number; dz: number}> = [];
 
   const _na = new THREE.Vector3();
   const _nb = new THREE.Vector3();
   const _nc = new THREE.Vector3();
-  const _tileFwd = new THREE.Vector3();
+  const _boxTmp = new THREE.Box3();
 
   const shadowStructureChunks: THREE.Mesh[] = [];
   const shadowRailingChunks: THREE.Mesh[] = [];
 
   rawCity.traverse((obj) => {
     if (!(obj instanceof THREE.Mesh)) return;
+    if (!validMeshes.has(obj)) return;
     const rawMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
     if (!rawMat) return;
 
     const matName = (rawMat.name || '').trim();
-    const cls = classifyMeshSurface(obj.name, matName);
+    const groupName = getRootGroupName(obj, rawCity);
+    const cls = classifyMeshSurface(obj.name, matName, groupName);
     if (cls.skipVisual) return;
 
-    const isUntexturedPalette = /^colormap$/i.test(matName) && !(rawMat as THREE.MeshStandardMaterial).map;
-    const mat = isUntexturedPalette
-      ? (cls.isBarrier ? barrierMat : cls.isGroundTile ? grassTileMat : roadPaletteMat)
-      : rawMat;
-    const matTag = cls.isBarrier
-      ? 'BigCityBarrier'
-      : cls.isGroundTile
-        ? 'BigCityGrass'
-        : cls.isAnyRoad
-          ? 'BigCityRoad'
-          : (matName || obj.name);
-
-    const matId = getMatId(mat);
+    const matTag = getMeshTag(cls, obj.name, matName);
+    const matId = getMatId(rawMat, cls, obj.name);
     const geo = obj.geometry as THREE.BufferGeometry;
     const pos = geo.getAttribute('position');
     if (!pos) return;
@@ -1436,39 +2193,113 @@ export async function loadGlbCityVisual(
     const idx = geo.getIndex();
     const count = idx ? idx.count : pos.count;
 
-    // Collect exact ground-level road-straight tile centers & road axes for crisp spawning
-    if (/^road-straight($|_)/i.test(obj.name)) {
-      _a.set(0, 0, 0).applyMatrix4(obj.matrixWorld);
-      const wy = _a.y + offsetY;
-      if (Math.abs(wy) < 0.6) {
-        _tileFwd.set(1, 0, 0).transformDirection(obj.matrixWorld);
-        const len = Math.hypot(_tileFwd.x, _tileFwd.z) || 1;
-        straightTiles.push({
-          cx: _a.x + offsetX,
-          cz: _a.z + offsetZ,
-          cy: wy,
-          dx: _tileFwd.x / len,
-          dz: _tileFwd.z / len,
+    // Track individual crosswalks, stop lines, bus-bay markings, and compact hubs so initial spawn avoids them
+    // (Skip giant combined city-wide AABBs from merged meshes like IntersectionAprons / Crosswalks!)
+    if (cls.isDecal) {
+      for (let i = 0; i + 2 < count; i += 3) {
+        const ia = idx ? idx.getX(i) : i;
+        const ib = idx ? idx.getX(i + 1) : i + 1;
+        const ic = idx ? idx.getX(i + 2) : i + 2;
+        _a.fromBufferAttribute(pos, ia).applyMatrix4(obj.matrixWorld);
+        _b.fromBufferAttribute(pos, ib).applyMatrix4(obj.matrixWorld);
+        _c.fromBufferAttribute(pos, ic).applyMatrix4(obj.matrixWorld);
+        const pad = 2.5;
+        noSpawnBoxes.push({
+          minX: Math.min(_a.x, _b.x, _c.x) + offsetX - pad,
+          maxX: Math.max(_a.x, _b.x, _c.x) + offsetX + pad,
+          minZ: Math.min(_a.z, _b.z, _c.z) + offsetZ - pad,
+          maxZ: Math.max(_a.z, _b.z, _c.z) + offsetZ + pad,
         });
+      }
+    } else if (
+      cls.isHubOrYard ||
+      groupName === 'PackDetails_RoadYard_BusBays' ||
+      groupName === 'JunctionHubs_ZeroGaps'
+    ) {
+      geo.computeBoundingBox();
+      if (geo.boundingBox && isBoxFinite(geo.boundingBox)) {
+        _boxTmp.copy(geo.boundingBox).applyMatrix4(obj.matrixWorld);
+        if (isBoxFinite(_boxTmp)) {
+          const sx = _boxTmp.max.x - _boxTmp.min.x;
+          const sz = _boxTmp.max.z - _boxTmp.min.z;
+          if (sx <= 60 && sz <= 60) {
+            const pad = 4;
+            noSpawnBoxes.push({
+              minX: _boxTmp.min.x + offsetX - pad,
+              maxX: _boxTmp.max.x + offsetX + pad,
+              minZ: _boxTmp.min.z + offsetZ - pad,
+              maxZ: _boxTmp.max.z + offsetZ + pad,
+            });
+          }
+        }
       }
     }
 
-    // Keep single flat water/ground planes unchunked with frozen static matrices
+    // Collect straight primary asphalt road corridors using world-space AABB (axis-agnostic!)
+    if (cls.isAnyRoad && cls.isPrimaryRoad) {
+      geo.computeBoundingBox();
+      if (geo.boundingBox && isBoxFinite(geo.boundingBox)) {
+        _boxTmp.copy(geo.boundingBox).applyMatrix4(obj.matrixWorld);
+        if (!isBoxFinite(_boxTmp)) return;
+        const sx = _boxTmp.max.x - _boxTmp.min.x;
+        const sz = _boxTmp.max.z - _boxTmp.min.z;
+        const length = Math.max(sx, sz);
+        const width = Math.min(sx, sz);
+        // Filter out sweeping corner meshes (which have large both-axis footprints like 800×114 m)
+        if (length >= 120 && width >= 8 && width <= 30) {
+          const alongX = sx >= sz;
+          straightSegments.push({
+            minX: _boxTmp.min.x + offsetX,
+            maxX: _boxTmp.max.x + offsetX,
+            minZ: _boxTmp.min.z + offsetZ,
+            maxZ: _boxTmp.max.z + offsetZ,
+            cx: (_boxTmp.min.x + _boxTmp.max.x) * 0.5 + offsetX,
+            cz: (_boxTmp.min.z + _boxTmp.max.z) * 0.5 + offsetZ,
+            cy: _boxTmp.max.y + offsetY,
+            dx: alongX ? 1 : 0,
+            dz: alongX ? 0 : 1,
+            width,
+            length,
+          });
+        }
+      }
+    }
+
+    // Keep single flat water/concrete island planes unchunked with frozen static matrices
     if (cls.isWater || cls.isGroundPlane) {
       const cloned = geo.clone();
       cloned.applyMatrix4(obj.matrixWorld);
       cloned.translate(offsetX, offsetY, offsetZ);
       cloned.computeBoundingBox();
       cloned.computeBoundingSphere();
-      const mesh = new THREE.Mesh(cloned, mat);
-      mesh.name = `${matName || obj.name}_surface`;
-      mesh.renderOrder = -1;
+      const mesh = new THREE.Mesh(cloned, rawMat);
+      mesh.name = `${matTag}_surface`;
+      mesh.renderOrder = cls.renderOrder;
       mesh.castShadow = false;
       mesh.receiveShadow = cls.receiveShadow;
       mesh.frustumCulled = false;
       mesh.matrixAutoUpdate = false;
       mesh.updateMatrix();
       group.add(mesh);
+
+      if (cls.isDrivable) {
+        const cPos = cloned.getAttribute('position');
+        const cIdx = cloned.getIndex();
+        const cCount = cIdx ? cIdx.count : cPos.count;
+        for (let i = 0; i + 2 < cCount; i += 3) {
+          _a.fromBufferAttribute(cPos, cIdx ? cIdx.getX(i) : i);
+          _b.fromBufferAttribute(cPos, cIdx ? cIdx.getX(i + 1) : i + 1);
+          _c.fromBufferAttribute(cPos, cIdx ? cIdx.getX(i + 2) : i + 2);
+          const rec = createTriangleRecord(
+            _a.x, _a.y, _a.z,
+            _b.x, _b.y, _b.z,
+            _c.x, _c.y, _c.z,
+            cls.surfaceType,
+            cls.gripScale,
+          );
+          if (rec) surfaceTriangles.push(rec);
+        }
+      }
       return;
     }
 
@@ -1498,17 +2329,30 @@ export async function loadGlbCityVisual(
       const centroidZ = (az + bz + cz) / 3;
       const cellX = Math.floor(centroidX / CITY_CHUNK_SIZE_M);
       const cellZ = Math.floor(centroidZ / CITY_CHUNK_SIZE_M);
-      const chunkKey = `${matId}:${cls.isBarrier ? 'B' : cls.isGroundTile ? 'G' : cls.isAnyRoad ? 'R' : 'P'}:${cellX},${cellZ}`;
+      const bucket = cls.isDecal
+        ? 'D'
+        : cls.isHubOrYard
+          ? 'H'
+          : cls.isAnyRoad
+            ? 'R'
+            : cls.isCurb
+              ? 'C'
+              : cls.isSidewalk
+                ? 'S'
+                : cls.isBarrier
+                  ? 'B'
+                  : 'P';
+      const chunkKey = `${matId}:${bucket}:${cellX},${cellZ}`;
 
       let acc = chunkMap.get(chunkKey);
       if (!acc) {
         acc = {
-          material: mat,
+          material: rawMat,
           name: `${matTag}_${cellX}_${cellZ}`,
           castBase: cls.castShadowBase,
           isRailing: cls.isRailing,
           receiveShadow: cls.receiveShadow,
-          renderOrder: cls.isDecal ? 1 : 0,
+          renderOrder: cls.renderOrder,
           positions: [],
           normals: [],
           uvs: [],
@@ -1545,11 +2389,10 @@ export async function loadGlbCityVisual(
       _triNorm.crossVectors(_ab, _ac);
       const area2 = _triNorm.length();
       if (area2 < 1e-4) continue;
-      // Note: some exported road faces may be wound downward (doubleSided); take abs for drivable check
       const nyAbs = Math.abs(_triNorm.y) / area2;
       const nySigned = _triNorm.y / area2;
 
-      if (cls.isDrivable && nyAbs >= 0.55) {
+      if (cls.isDrivable && nyAbs >= 0.65) {
         const rec = createTriangleRecord(
           ax, ay, az,
           bx, by, bz,
@@ -1562,46 +2405,27 @@ export async function loadGlbCityVisual(
         if (cls.isAnyRoad && nyAbs > 0.96) {
           const midY = (ay + by + cy) / 3;
           const area = area2 * 0.5;
-          // Prefer flat harbor-level asphalt triangles near y = 0 for clean initial spawn
-          if (Math.abs(midY) < 0.8 && area >= 4.0) {
-            let ux = 1;
-            let uz = 0;
-            if (routeSegments.length > 0) {
-              let bestDistSq = Infinity;
-              for (let r = 0; r < routeSegments.length; r++) {
-                const seg = routeSegments[r];
-                const d2 = (seg.mx - centroidX) ** 2 + (seg.mz - centroidZ) ** 2;
-                if (d2 < bestDistSq) {
-                  bestDistSq = d2;
-                  ux = seg.dx;
-                  uz = seg.dz;
-                }
-              }
-            } else {
-              const e0x = bx - ax;
-              const e0z = bz - az;
-              const l0 = Math.hypot(e0x, e0z) || 1;
-              ux = e0x / l0;
-              uz = e0z / l0;
-            }
+          if (area >= 2.0 && midY >= -6 && midY <= 12) {
+            const e0x = bx - ax;
+            const e0z = bz - az;
+            const l0 = Math.hypot(e0x, e0z) || 1;
             spawnCandidates.push({
               cx: centroidX,
               cz: centroidZ,
               cy: midY,
               area,
               isPrimary: cls.isPrimaryRoad,
-              dirX: ux,
-              dirZ: uz,
+              dirX: e0x / l0,
+              dirZ: e0z / l0,
             });
           }
         }
       }
 
-      // Extract solid steep walls/barriers/pillars around drivable elevation range
       if (cls.isObstacle && Math.abs(nySigned) < 0.45) {
         const triMinY = Math.min(ay, by, cy);
         const triMaxY = Math.max(ay, by, cy);
-        if (triMaxY - triMinY >= 0.35 && triMaxY >= 0.2 && triMinY <= 46) {
+        if (triMaxY - triMinY >= 0.25 && triMaxY >= -0.5 && triMinY <= 26) {
           const dAB = (bx - ax) ** 2 + (bz - az) ** 2;
           const dAC = (cx - ax) ** 2 + (cz - az) ** 2;
           const dBC = (cx - bx) ** 2 + (cz - bz) ** 2;
@@ -1622,7 +2446,7 @@ export async function loadGlbCityVisual(
             p2x = cx;
             p2z = cz;
           }
-          if (maxD >= 0.5 && maxD <= 900) {
+          if (maxD >= 0.12 && maxD <= 2500) {
             const k1 = `${Math.round(p1x * 2)},${Math.round(p1z * 2)}`;
             const k2 = `${Math.round(p2x * 2)},${Math.round(p2z * 2)}`;
             const edgeKey = `${k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`}|${Math.round(triMinY * 0.5)}`;
@@ -1664,7 +2488,6 @@ export async function loadGlbCityVisual(
     mesh.frustumCulled = true;
     mesh.receiveShadow = acc.receiveShadow;
     mesh.castShadow = !isSoftwareGl && acc.castBase && !acc.isRailing;
-    // Freeze static world matrices so Three.js skips redundant per-frame matrix updates
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();
     if (acc.castBase) {
@@ -1682,18 +2505,17 @@ export async function loadGlbCityVisual(
     group.add(mesh);
   });
 
-  // Dispose raw unchunked source geometries
   rawCity.traverse((obj) => {
     if (obj instanceof THREE.Mesh) obj.geometry.dispose();
   });
 
   const surfaceIndex = createMeshSurfaceIndex(surfaceTriangles, {
     fallbackHeight: 0.0,
-    cellSizeM: 18,
-    streetName: 'Большой город',
+    cellSizeM: 22,
+    streetName: 'Российские улицы',
   });
 
-  // Soft outer perimeter walls just outside city bounds
+  // Soft outer perimeter walls just outside city island bounds
   const pad = 25;
   const px0 = worldMinX - pad;
   const px1 = worldMaxX + pad;
@@ -1713,99 +2535,210 @@ export async function loadGlbCityVisual(
     maxY: -pz0 + 20,
   });
 
-  // Spawn dead-straight in the right-hand lane of a flat ground-level road-straight near city center
+  const isClearOfNoSpawn = (x: number, z: number) => {
+    for (let i = 0; i < noSpawnBoxes.length; i++) {
+      const b = noSpawnBoxes[i];
+      if (x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ) return false;
+    }
+    return true;
+  };
+
+  // Spawn straight in the right-hand lane of the longest central boulevard, clear of hubs/crosswalks/bus bays
   let chosenX = 0;
+  let chosenY = 0;
   let chosenZ = 0;
   let chosenDirX = 1;
   let chosenDirZ = 0;
   let foundPreferred = false;
 
-  if (straightTiles.length > 0) {
-    const scored = straightTiles.map((t) => {
-      let run = 0;
-      for (const step of [-10, 10, 20, 30, 40]) {
-        const s = surfaceIndex.sample(t.cx + t.dx * step, t.cz + t.dz * step, t.cy);
-        if (s.surfaceType === 'asphalt' && Math.abs(s.height - t.cy) < 0.8) run++;
-      }
-      let revRun = 0;
-      for (const step of [-10, 10, 20, 30, 40]) {
-        const s = surfaceIndex.sample(t.cx - t.dx * step, t.cz - t.dz * step, t.cy);
-        if (s.surfaceType === 'asphalt' && Math.abs(s.height - t.cy) < 0.8) revRun++;
-      }
-      const bestRun = Math.max(run, revRun);
-      const distCenter = Math.hypot(t.cx, t.cz);
+  if (straightSegments.length > 0) {
+    const scored = straightSegments.map((seg) => {
+      const distCenter = Math.hypot(seg.cx, seg.cz);
+      const widthBonus = seg.width >= 12 ? 320 : 0;
       return {
-        t,
-        useRev: revRun > run,
-        score: bestRun * 140 - distCenter,
+        seg,
+        score: Math.min(seg.length, 1050) + widthBonus - distCenter * 1.2,
       };
     });
     scored.sort((a, b) => b.score - a.score);
 
     for (const item of scored) {
-      const dx = item.useRev ? -item.t.dx : item.t.dx;
-      const dz = item.useRev ? -item.t.dz : item.t.dz;
-      const rx = -dz;
-      const rz = dx;
-      const sx = item.t.cx + rx * 1.65;
-      const sz = item.t.cz + rz * 1.65;
-      const centerSurf = surfaceIndex.sample(sx, sz, item.t.cy);
-      if (centerSurf.surfaceType !== 'asphalt') continue;
+      const {seg} = item;
+      // Exact 1:1 GOST inner right-hand lane center (3.50 m lane => centerline + 1.75 m!)
+      const laneOffset = 1.75;
+      const rx = -seg.dz;
+      const rz = seg.dx;
+      const halfSpan = Math.max(0, seg.length * 0.5 - 35);
 
-      let ok = true;
-      for (const dist of [-6, 0, 8, 16]) {
-        const px = sx + dx * dist;
-        const pz = sz + dz * dist;
-        const ps = surfaceIndex.sample(px, pz, centerSurf.height);
-        if (ps.surfaceType !== 'asphalt' || Math.abs(ps.height - centerSurf.height) > 0.8) {
-          ok = false;
-          break;
+      const candidates: Array<{sx: number; sz: number; distCenter: number}> = [];
+      for (let t = -halfSpan; t <= halfSpan; t += 14) {
+        const sx = seg.cx + seg.dx * t + rx * laneOffset;
+        const sz = seg.cz + seg.dz * t + rz * laneOffset;
+        if (!isClearOfNoSpawn(sx, sz)) continue;
+        // Prefer spawning ~35-45 m west of central intersection stop line so the 4-way crosswalks sit cleanly ahead
+        const dGoal = Math.hypot(sx - -75, sz - 0);
+        candidates.push({sx, sz, distCenter: dGoal});
+      }
+      candidates.sort((a, b) => a.distCenter - b.distCenter);
+
+      for (const cand of candidates) {
+        const centerSurf = surfaceIndex.sample(cand.sx, cand.sz, seg.cy);
+        if (centerSurf.surfaceType !== 'asphalt') continue;
+
+        let ok = true;
+        for (const dist of [-12, 0, 12, 26]) {
+          const px = cand.sx + seg.dx * dist;
+          const pz = cand.sz + seg.dz * dist;
+          const ps = surfaceIndex.sample(px, pz, centerSurf.height);
+          if (ps.surfaceType !== 'asphalt' || Math.abs(ps.height - centerSurf.height) > 0.35) {
+            ok = false;
+            break;
+          }
+          const col = resolveBuildingCollisions(
+            px,
+            pz,
+            seg.dx,
+            seg.dz,
+            -rx,
+            -rz,
+            1.15,
+            2.4,
+            obstacleWorld,
+            ps.height,
+          );
+          if (col.hit) {
+            ok = false;
+            break;
+          }
         }
-        const col = resolveBuildingCollisions(px, pz, dx, dz, -rx, -rz, 1.15, 2.4, obstacleWorld, ps.height);
-        if (col.hit) {
-          ok = false;
+        if (ok) {
+          chosenX = cand.sx;
+          chosenY = centerSurf.height;
+          chosenZ = cand.sz;
+          chosenDirX = seg.dx;
+          chosenDirZ = seg.dz;
+          foundPreferred = true;
           break;
         }
       }
-      if (ok) {
-        chosenX = sx;
-        chosenZ = sz;
-        chosenDirX = dx;
-        chosenDirZ = dz;
-        foundPreferred = true;
-        break;
-      }
+      if (foundPreferred) break;
     }
   }
 
   if (!foundPreferred && spawnCandidates.length > 0) {
-    spawnCandidates.sort((a, b) => {
+    // Score primary road triangles (1ROAD_SUB0_1) by widest collision-free forward street corridor
+    const sorted = [...spawnCandidates].sort((a, b) => {
       if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
-      return Math.hypot(a.cx, a.cz) - Math.hypot(b.cx, b.cz);
+      return b.area - a.area;
     });
-    chosenX = spawnCandidates[0].cx;
-    chosenZ = spawnCandidates[0].cz;
-    chosenDirX = spawnCandidates[0].dirX;
-    chosenDirZ = spawnCandidates[0].dirZ;
+
+    // Pick up to 140 spatially spread candidates so search finishes in a few ms
+    const picked: typeof spawnCandidates = [];
+    for (let i = 0; i < sorted.length && picked.length < 140; i++) {
+      const c = sorted[i];
+      let tooClose = false;
+      for (let j = 0; j < picked.length; j++) {
+        if ((picked[j].cx - c.cx) ** 2 + (picked[j].cz - c.cz) ** 2 < 25) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (!tooClose) picked.push(c);
+    }
+
+    let bestScore = -1;
+    for (let i = 0; i < picked.length; i++) {
+      const c = picked[i];
+      const baseSurf = surfaceIndex.sample(c.cx, c.cz, c.cy);
+      if (baseSurf.surfaceType !== 'asphalt') continue;
+
+      // Reject spots directly overlapping walls, poles, fences, or parked cars
+      const spotCol = resolveBuildingCollisions(
+        c.cx, c.cz, 1, 0, 0, 1, 1.45, 2.7, obstacleWorld, baseSurf.height,
+      );
+      if (spotCol.hit) continue;
+
+      for (let k = 0; k < 12; k++) {
+        const ang = (k / 12) * Math.PI * 2;
+        const dx = Math.cos(ang);
+        const dz = Math.sin(ang);
+        const rx = -dz;
+        const rz = dx;
+
+        let clearBack = true;
+        for (const bd of [-3, -6]) {
+          const px = c.cx + dx * bd;
+          const pz = c.cz + dz * bd;
+          const ps = surfaceIndex.sample(px, pz, baseSurf.height);
+          if (ps.surfaceType !== 'asphalt' || Math.abs(ps.height - baseSurf.height) > 1.0) {
+            clearBack = false;
+            break;
+          }
+          const col = resolveBuildingCollisions(
+            px, pz, dx, dz, -rx, -rz, 1.25, 2.5, obstacleWorld, ps.height,
+          );
+          if (col.hit) {
+            clearBack = false;
+            break;
+          }
+        }
+        if (!clearBack) continue;
+
+        let clearDist = 0;
+        for (let d = 3; d <= 36; d += 3) {
+          const px = c.cx + dx * d;
+          const pz = c.cz + dz * d;
+          const ps = surfaceIndex.sample(px, pz, baseSurf.height);
+          if (ps.surfaceType !== 'asphalt' || Math.abs(ps.height - baseSurf.height) > 1.8) break;
+          const col = resolveBuildingCollisions(
+            px, pz, dx, dz, -rx, -rz, 1.25, 2.5, obstacleWorld, ps.height,
+          );
+          if (col.hit) break;
+          clearDist = d;
+        }
+        const score =
+          clearDist +
+          (c.isPrimary ? 10 : 0) -
+          Math.hypot(c.cx, c.cz) * 0.05 -
+          (1 - baseSurf.normal.y) * 180;
+        if (score > bestScore && clearDist >= 6) {
+          bestScore = score;
+          chosenX = c.cx;
+          chosenY = baseSurf.height;
+          chosenZ = c.cz;
+          chosenDirX = dx;
+          chosenDirZ = dz;
+          foundPreferred = true;
+        }
+      }
+    }
+
+    if (!foundPreferred) {
+      chosenX = sorted[0].cx;
+      chosenY = sorted[0].cy;
+      chosenZ = sorted[0].cz;
+      chosenDirX = sorted[0].dirX;
+      chosenDirZ = sorted[0].dirZ;
+    }
   }
 
-  const spawnSurf = surfaceIndex.sample(chosenX, chosenZ, 0);
+  const spawnSurf = surfaceIndex.sample(chosenX, chosenZ, chosenY);
   const spawnPose: SpawnPose = {
     mapX: chosenX,
     mapY: -chosenZ,
     x: chosenX,
-    y: spawnSurf.height,
+    // Spawn slightly above asphalt (+0.06 m) so wheels never clip or snag on start
+    y: spawnSurf.height + 0.06,
     z: chosenZ,
     // carChassis heading convention: fwd = (cos(heading), 0, -sin(heading))
     heading: Math.atan2(-chosenDirZ, chosenDirX),
-    streetName: 'Большой город',
+    streetName: 'Российские улицы',
     normal: spawnSurf.normal,
   };
 
   group.updateMatrixWorld(true);
-  const asphaltTex = createAsphaltTexture(maxAnisotropy);
+  const asphaltTex = fallbackAsphaltTex;
 
-  // Cache last draw-distance cull state so stationary frames skip chunk scans completely
   let lastCullX = Number.NaN;
   let lastCullZ = Number.NaN;
   let lastCullDist = Number.NaN;
@@ -1831,7 +2764,7 @@ export async function loadGlbCityVisual(
       lastCullX = camX;
       lastCullZ = camZ;
       lastCullDist = drawDistanceM;
-      const maxRange = drawDistanceM + 140;
+      const maxRange = drawDistanceM + 200;
       for (let i = 0; i < cullableChunks.length; i++) {
         const ch = cullableChunks[i];
         const dist = Math.hypot(ch.cx - camX, ch.cz - camZ) - ch.radius;
@@ -1840,8 +2773,18 @@ export async function loadGlbCityVisual(
     },
     dispose() {
       asphaltTex.dispose();
-      colormapTex.dispose();
+      asphaltPbr.roughnessMap.dispose();
+      fallbackGrassTex.dispose();
+      fallbackConcreteTex.dispose();
+      fallbackBarkTex.dispose();
+      fallbackFoliageTex.dispose();
+      fallbackLatticeTex.dispose();
+      for (const fp of facadePbrs) {
+        fp.map.dispose();
+        fp.roughnessMap.dispose();
+      }
       const disposedMats = new Set<THREE.Material>();
+      const disposedTex = new Set<THREE.Texture>();
       group.traverse((object) => {
         if (!(object instanceof THREE.Mesh)) return;
         object.geometry.dispose();
@@ -1849,6 +2792,15 @@ export async function loadGlbCityVisual(
         for (const material of materials) {
           if (!disposedMats.has(material)) {
             disposedMats.add(material);
+            const std = material as THREE.MeshStandardMaterial;
+            if (std.map && !disposedTex.has(std.map)) {
+              disposedTex.add(std.map);
+              std.map.dispose();
+            }
+            if (std.roughnessMap && !disposedTex.has(std.roughnessMap)) {
+              disposedTex.add(std.roughnessMap);
+              std.roughnessMap.dispose();
+            }
             material.dispose();
           }
         }
@@ -1856,5 +2808,6 @@ export async function loadGlbCityVisual(
     },
   };
 }
+
 
 

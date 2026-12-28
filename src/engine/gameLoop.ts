@@ -171,7 +171,7 @@ export async function mountGameEngine(
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 0.86;
   renderer.shadowMap.enabled = !isSoftwareGl && QUALITY_PRESETS[activePresetId].shadows;
-  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   container.innerHTML = '';
   container.appendChild(renderer.domElement);
   renderer.domElement.style.display = 'block';
@@ -233,24 +233,22 @@ export async function mountGameEngine(
   const ambient = new THREE.AmbientLight(0x5c6d82, 0.15);
   scene.add(ambient);
 
-  const hemi = new THREE.HemisphereLight(0x8db6e6, 0x363d34, 0.48);
+  const hemi = new THREE.HemisphereLight(0x9ec6f2, 0x454a3e, 0.72);
   scene.add(hemi);
 
-  const sun = new THREE.DirectionalLight(0xfff2da, 2.05);
+  const sun = new THREE.DirectionalLight(0xfff1d6, 2.25);
   sun.castShadow = !isSoftwareGl && QUALITY_PRESETS[activePresetId].shadows;
-  sun.shadow.mapSize.set(
-    QUALITY_PRESETS[activePresetId].shadowMapSize,
-    QUALITY_PRESETS[activePresetId].shadowMapSize,
-  );
+  const sunShadowSize = Math.max(2048, QUALITY_PRESETS[activePresetId].shadowMapSize);
+  sun.shadow.mapSize.set(sunShadowSize, sunShadowSize);
   sun.shadow.camera.near = 2;
-  sun.shadow.camera.far = 160;
-  const shadowSpan = 36;
+  sun.shadow.camera.far = 210;
+  const shadowSpan = 58;
   sun.shadow.camera.left = -shadowSpan;
   sun.shadow.camera.right = shadowSpan;
   sun.shadow.camera.top = shadowSpan;
   sun.shadow.camera.bottom = -shadowSpan;
-  sun.shadow.bias = -0.0005;
-  sun.shadow.normalBias = 0.025;
+  sun.shadow.bias = -0.00045;
+  sun.shadow.normalBias = 0.03;
   scene.add(sun, sun.target);
 
   const controls = new OrbitControls(camera, renderer.domElement);
@@ -696,7 +694,7 @@ export async function mountGameEngine(
     root.updateMatrixWorld(true);
     root.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
-      if (/^(BigCityRoad|BigCityGrass|tile-low|road-|asph|grass|ocean__|Object865|alpha|Object1041|material_34|material_31|CitySeaBackdrop|CityGroundBackdrop|bg\.001|CENTER_ROUTE|dir_light|traffic_|Material__2459)/i.test(obj.name) ||
+      if (/^(RussianStreetsCity|BigCityRussian|BigCityPhoto|BigCityRoad|BigCitySidewalk|BigCityCurb|BigCityHub|BigCityYard|BigCityDecal|BigCityGrass|ConcreteIsland|ConcreteEmbankment|IntersectionAprons|ParkingYard|BusBayMarkings|WhiteLines|CityWaterBlue|IslandConcreteGround|DoubleWhiteLine|FlatConcreteAsphaltBase|ParkingLotAsphalt|Roads_|Road_|Roundabout|JunctionHubs|PackDetails|Crosswalks|crosswalk_|hub_|water_|dw_|parking_pad|tile-low|road-|asph|1?grass|ocean__|Object865|alpha|Object1041|material_1$|material_3$|material_93$|material_34|material_31|CitySeaBackdrop|CityGroundBackdrop|bg\.001|CENTER_ROUTE|dir_light|traffic_|Material__2459)/i.test(obj.name) ||
           /hav_asphalt|hav_stoneroad|hav_road_park|hav_tiledfloor|hav_grass|hav_ocean|hav_Sky|startLineDay|turnArrows|godrays|castle_bloom|Plane|Material\.002|Two_Lane|local_Lane|Crossing|Asphalt_Middle|Asphalt_Side|Pavement_Side|TrafficLights_White/i.test(obj.name)) {
         return;
       }
@@ -1099,7 +1097,7 @@ export async function mountGameEngine(
     }
 
     const initPreset = QUALITY_PRESETS[activePresetId];
-    cityVisual.setShadows(initPreset.shadows, activePresetId === 'high' || activePresetId === 'ultra');
+    cityVisual.setShadows(initPreset.shadows, initPreset.shadows);
     scene.add(cityVisual.group);
     surfaceIndex = cityVisual.surfaceIndex;
     world = cityVisual.obstacleWorld;
