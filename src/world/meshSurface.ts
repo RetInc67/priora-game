@@ -51,13 +51,15 @@ export function createMeshSurfaceIndex(
   options: {fallbackHeight?: number; cellSizeM?: number; streetName?: string} = {},
 ): WorldSurfaceIndex {
   const cellSize = Math.max(2, options.cellSizeM ?? 16);
-  const cells = new Map<string, SurfaceTriangle[]>();
-  const key = (x: number, z: number) => `${Math.floor(x / cellSize)},${Math.floor(z / cellSize)}`;
+  const cells = new Map<number, SurfaceTriangle[]>();
+  // Числовой ключ: без сборки строк 500 раз в секунду
+  const cellKey = (ix: number, iz: number) => (ix + 32768) * 65536 + (iz + 32768);
+  const key = (x: number, z: number) => cellKey(Math.floor(x / cellSize), Math.floor(z / cellSize));
   for (const tri of triangles) {
     const x0 = Math.floor(tri.minX / cellSize), x1 = Math.floor(tri.maxX / cellSize);
     const z0 = Math.floor(tri.minZ / cellSize), z1 = Math.floor(tri.maxZ / cellSize);
     for (let ix = x0; ix <= x1; ix++) for (let iz = z0; iz <= z1; iz++) {
-      const k = `${ix},${iz}`;
+      const k = cellKey(ix, iz);
       let bucket = cells.get(k);
       if (!bucket) cells.set(k, bucket = []);
       bucket.push(tri);

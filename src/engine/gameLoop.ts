@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+import {raycastWallMesh} from '../world/wallMesh';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
 import {PRIORA_PHYSICS, type GearId} from '../config/prioraPhysics';
 import {
@@ -238,8 +239,6 @@ export async function mountGameEngine(
 
   const sun = new THREE.DirectionalLight(0xfff1d6, 2.25);
   sun.castShadow = !isSoftwareGl && QUALITY_PRESETS[activePresetId].shadows;
-  const sunShadowSize = Math.max(2048, QUALITY_PRESETS[activePresetId].shadowMapSize);
-  sun.shadow.mapSize.set(sunShadowSize, sunShadowSize);
   sun.shadow.camera.near = 2;
   sun.shadow.camera.far = 210;
   const shadowSpan = 58;
@@ -250,6 +249,21 @@ export async function mountGameEngine(
   sun.shadow.bias = -0.00045;
   sun.shadow.normalBias = 0.03;
   scene.add(sun, sun.target);
+
+  // Город статичен: карту теней перерисовываем только когда тень-камера сдвинулась.
+  // Машина в эту карту не попадает (кроме «Ультра»), под ней контактная тень.
+  const SHADOW_SNAP_M = 8;
+  const configureShadows = () => {
+    const preset = QUALITY_PRESETS[activePresetId];
+    if (sun.shadow.mapSize.x !== preset.shadowMapSize) {
+      sun.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize);
+      sun.shadow.map?.dispose();
+      sun.shadow.map = null;
+    }
+    renderer.shadowMap.autoUpdate = activePresetId === 'ultra';
+    renderer.shadowMap.needsUpdate = true;
+  };
+  configureShadows();
 
   const controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = !isSoftwareGl;
@@ -672,72 +686,6 @@ export async function mountGameEngine(
     lookPitch += (lookPitchTarget - lookPitch) * k;
   };
 
-  // ---- Camera colliders: wall triangles and instanced props, bucketed in a grid ----
-  const colliderCells = new Map<number, THREE.Mesh[]>();
-  const colliderMeshes: THREE.Mesh[] = [];
-  const instancedColliders: THREE.Object3D[] = [];
-  const colliderMaterial = new THREE.MeshBasicMaterial({side: THREE.DoubleSide});
-  const raycaster = new THREE.Raycaster();
-  const rayCandidates: THREE.Object3D[] = [];
-  const rayHits: THREE.Intersection[] = [];
-  const cellKey = (ix: number, iz: number) => (ix + 4096) * 8192 + (iz + 4096);
-
-  const buildCameraColliders = (root: THREE.Object3D) => {
-    const buckets = new Map<number, number[]>();
-    const a = new THREE.Vector3();
-    const b = new THREE.Vector3();
-    const c = new THREE.Vector3();
-    const normal = new THREE.Vector3();
-    const tri = new THREE.Triangle();
-    const size = CAM.colliderCellM;
-
-    root.updateMatrixWorld(true);
-    root.traverse((obj) => {
-      if (!(obj instanceof THREE.Mesh)) return;
-      if (/^(RussianStreetsCity|BigCityRussian|BigCityPhoto|BigCityRoad|BigCitySidewalk|BigCityCurb|BigCityHub|BigCityYard|BigCityDecal|BigCityGrass|ConcreteIsland|ConcreteEmbankment|IntersectionAprons|ParkingYard|BusBayMarkings|WhiteLines|CityWaterBlue|IslandConcreteGround|DoubleWhiteLine|FlatConcreteAsphaltBase|ParkingLotAsphalt|Roads_|Road_|Roundabout|JunctionHubs|PackDetails|Crosswalks|crosswalk_|hub_|water_|dw_|parking_pad|tile-low|road-|asph|1?grass|ocean__|Object865|alpha|Object1041|material_1$|material_3$|material_93$|material_34|material_31|CitySeaBackdrop|CityGroundBackdrop|bg\.001|CENTER_ROUTE|dir_light|traffic_|Material__2459)/i.test(obj.name) ||
-          /hav_asphalt|hav_stoneroad|hav_road_park|hav_tiledfloor|hav_grass|hav_ocean|hav_Sky|startLineDay|turnArrows|godrays|castle_bloom|Plane|Material\.002|Two_Lane|local_Lane|Crossing|Asphalt_Middle|Asphalt_Side|Pavement_Side|TrafficLights_White/i.test(obj.name)) {
-        return;
-      }
-      if (obj instanceof THREE.InstancedMesh) {
-        instancedColliders.push(obj);
-        return;
-      }
-      const geo = obj.geometry as THREE.BufferGeometry;
-      const pos = geo.getAttribute('position');
-      if (!pos) return;
-      const index = geo.getIndex();
-      const count = index ? index.count : pos.count;
-      for (let i = 0; i + 2 < count; i += 3) {
-        a.fromBufferAttribute(pos, index ? index.getX(i) : i).applyMatrix4(obj.matrixWorld);
-        b.fromBufferAttribute(pos, index ? index.getX(i + 1) : i + 1).applyMatrix4(obj.matrixWorld);
-        c.fromBufferAttribute(pos, index ? index.getX(i + 2) : i + 2).applyMatrix4(obj.matrixWorld);
-        // Keep steep faces only (walls), skip roads, roofs and curbs
-        if (Math.abs(tri.set(a, b, c).getNormal(normal).y) > 0.6) continue;
-        if (Math.max(a.y, b.y, c.y) - Math.min(a.y, b.y, c.y) < 0.5) continue;
-        const x0 = Math.floor(Math.min(a.x, b.x, c.x) / size);
-        const x1 = Math.floor(Math.max(a.x, b.x, c.x) / size);
-        const z0 = Math.floor(Math.min(a.z, b.z, c.z) / size);
-        const z1 = Math.floor(Math.max(a.z, b.z, c.z) / size);
-        for (let ix = x0; ix <= x1; ix++) {
-          for (let iz = z0; iz <= z1; iz++) {
-            const key = cellKey(ix, iz);
-            let list = buckets.get(key);
-            if (!list) buckets.set(key, (list = []));
-            list.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
-          }
-        }
-      }
-    });
-
-    buckets.forEach((verts, key) => {
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
-      geo.computeBoundingSphere();
-      const mesh = new THREE.Mesh(geo, colliderMaterial); // never added to the scene
-      colliderMeshes.push(mesh);
-      colliderCells.set(key, [mesh]);
-    });
-  };
 
   /** Returns the free boom length from `from` towards `to`, and the hard limit in `boomLimit`. */
   let boomLimit = 0;
@@ -749,31 +697,19 @@ export async function mountGameEngine(
     _rayDir.divideScalar(length);
     _camRight.crossVectors(_rayDir, THREE.Object3D.DEFAULT_UP).normalize();
 
-    const size = CAM.colliderCellM;
-    const reach = CAM.probeHalfWidthM + CAM.collisionPadM;
-    const x0 = Math.floor((Math.min(from.x, to.x) - reach) / size);
-    const x1 = Math.floor((Math.max(from.x, to.x) + reach) / size);
-    const z0 = Math.floor((Math.min(from.z, to.z) - reach) / size);
-    const z1 = Math.floor((Math.max(from.z, to.z) + reach) / size);
-
-    rayCandidates.length = 0;
-    for (let ix = x0; ix <= x1; ix++) {
-      for (let iz = z0; iz <= z1; iz++) {
-        const cell = colliderCells.get(cellKey(ix, iz));
-        if (cell) rayCandidates.push(cell[0]);
-      }
-    }
-    for (let i = 0; i < instancedColliders.length; i++) rayCandidates.push(instancedColliders[i]);
-
     let free = length;
     for (let side = -1; side <= 1; side++) {
       _rayOrigin.copy(from).addScaledVector(_camRight, side * CAM.probeHalfWidthM);
-      raycaster.set(_rayOrigin, _rayDir);
-      raycaster.far = length + CAM.collisionPadM;
-      rayHits.length = 0;
-      raycaster.intersectObjects(rayCandidates, false, rayHits);
-      if (rayHits.length > 0) {
-        const d = rayHits[0].distance;
+      const walls = world?.wallMesh;
+      if (!walls) continue;
+      const far = length + CAM.collisionPadM;
+      const d = raycastWallMesh(
+        walls,
+        _rayOrigin.x, _rayOrigin.y, _rayOrigin.z,
+        _rayDir.x, _rayDir.y, _rayDir.z,
+        far,
+      );
+      if (d < far) {
         boomLimit = Math.min(boomLimit, Math.max(0.2, d - 0.05));
         free = Math.min(free, Math.max(0.6, d - CAM.collisionPadM));
       }
@@ -1058,9 +994,17 @@ export async function mountGameEngine(
       .multiply(_SHADOW_FLAT);
 
     // Follow directional sun frustum smoothly around the Priora
-    sun.position.set(pos.x + 38, pos.y + 62, pos.z + 24);
-    sun.target.position.set(pos.x, pos.y, pos.z);
-    sun.target.updateMatrixWorld();
+    const snap = activePresetId === 'ultra' ? 0 : SHADOW_SNAP_M;
+    const sx = snap ? Math.round(pos.x / snap) * snap : pos.x;
+    const sy = snap ? Math.round(pos.y / 2) * 2 : pos.y;
+    const sz = snap ? Math.round(pos.z / snap) * snap : pos.z;
+    const t = sun.target.position;
+    if (t.x !== sx || t.y !== sy || t.z !== sz) {
+      sun.position.set(sx + 38, sy + 62, sz + 24);
+      t.set(sx, sy, sz);
+      sun.target.updateMatrixWorld();
+      renderer.shadowMap.needsUpdate = true;
+    }
   };
 
   const noopHandle = (): GameEngineHandle => ({
@@ -1102,7 +1046,6 @@ export async function mountGameEngine(
     surfaceIndex = cityVisual.surfaceIndex;
     world = cityVisual.obstacleWorld;
     spawnPose = cityVisual.spawnPose;
-    buildCameraColliders(cityVisual.group);
 
     callbacks.onLoadProgress('Загрузка Lada Priora (23 МБ)...', 0.42);
     prioraAsset = await loadPrioraModel({
@@ -1124,7 +1067,7 @@ export async function mountGameEngine(
     }
 
     prioraAsset.setLod(QUALITY_PRESETS[activePresetId].prioraLod);
-    prioraAsset.setShadows(!isSoftwareGl && QUALITY_PRESETS[activePresetId].shadows);
+    prioraAsset.setShadows(!isSoftwareGl && QUALITY_PRESETS[activePresetId].shadows, activePresetId === 'ultra');
 
     chassis = createCarChassisState({
       x: spawnPose.x,
@@ -1153,7 +1096,15 @@ export async function mountGameEngine(
     cityVisual.updateDrawDistance(camera.position.x, camera.position.z, drawDistanceM);
     if (!isSoftwareGl) {
       callbacks.onLoadProgress('Компиляция шейдеров...', 0.96);
-      renderer.compile(scene, camera);
+      // Прогреваем варианты шейдеров (фары/салон), чтобы не было фриза при переключении
+      for (const [cabin, head] of [[true, true], [false, true], [true, false], [false, false]]) {
+        prioraAsset.setCabinLight(cabin);
+        prioraAsset.setHeadlights(head);
+        renderer.compile(scene, camera);
+      }
+      prioraAsset.setHeadlights(headlightsOn);
+      prioraAsset.setCabinLight(activeCamPreset === 'interior');
+      renderer.shadowMap.needsUpdate = true;
     }
 
     sky.position.copy(camera.position);
@@ -1427,6 +1378,7 @@ export async function mountGameEngine(
       }
     }
 
+    prioraAsset?.setCabinLight(activeCamPreset === 'interior');
     sky.position.copy(camera.position);
     lastCullTick++;
     if (cityVisual && lastCullTick >= 6) {
@@ -1489,8 +1441,10 @@ export async function mountGameEngine(
     cityVisual?.setShadows(preset.shadows, id === 'high' || id === 'ultra');
     if (prioraAsset) {
       prioraAsset.setLod(preset.prioraLod);
-      prioraAsset.setShadows(!isSoftwareGl && preset.shadows);
+      prioraAsset.setShadows(!isSoftwareGl && preset.shadows, id === 'ultra');
     }
+    configureShadows();
+    updateShadowAndContact();
     applyRendererSize();
   };
 
@@ -1636,9 +1590,6 @@ export async function mountGameEngine(
       window.removeEventListener('mousemove', onLockedMouseMove);
       document.removeEventListener('pointerlockchange', onPointerLockChange);
       window.removeEventListener('blur', onLookBlur);
-      colliderMeshes.forEach((m) => m.geometry.dispose());
-      colliderMaterial.dispose();
-      colliderCells.clear();
       audio.dispose();
       prioraAsset?.dispose();
       cityVisual?.dispose();

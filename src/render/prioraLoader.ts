@@ -50,7 +50,8 @@ export interface PrioraVehicleAsset {
   setHeadlights: (on: boolean) => void;
   setBrakeLights: (intensity: number) => void;
   setLod: (tier: PrioraLodTier) => void;
-  setShadows: (enabled: boolean) => void;
+  setShadows: (enabled: boolean, castDynamic?: boolean) => void;
+  setCabinLight: (on: boolean) => void;
   dispose: () => void;
 }
 
@@ -1155,6 +1156,7 @@ export async function loadPrioraModel(options: {
       m.emissiveIntensity = rearLevel;
     }
     lowBeamLight.intensity = headlightsOn ? 6.8 : 0;
+    lowBeamLight.visible = headlightsOn; // выключенный свет иначе всё равно считается в каждом пикселе
     hlGlowMat.opacity = headlightsOn ? 0.85 : 0;
   };
   syncLightEmissives();
@@ -1178,18 +1180,19 @@ export async function loadPrioraModel(options: {
 
   let currentLod: PrioraLodTier = 'high';
   let shadowsEnabled = true;
+  let castDynamic = false;
 
   const applyShadowAndLod = () => {
     for (const m of microDetailMeshes) {
       m.visible = currentLod === 'high';
     }
     for (const m of bodyShadowMeshes) {
-      m.castShadow = shadowsEnabled;
+      m.castShadow = shadowsEnabled && castDynamic;
       m.receiveShadow = shadowsEnabled;
     }
     for (const m of heavyWheelShadowMeshes) {
       // On medium/low presets, skip shadow pass for 430k-tri wheel treads/spokes
-      m.castShadow = shadowsEnabled && currentLod === 'high';
+      m.castShadow = shadowsEnabled && castDynamic && currentLod === 'high';
       m.receiveShadow = shadowsEnabled;
     }
   };
@@ -1269,9 +1272,13 @@ export async function loadPrioraModel(options: {
       applyShadowAndLod();
       asset.triangleCountActive = countActiveTriangles();
     },
-    setShadows(enabled: boolean) {
+    setShadows(enabled: boolean, dynamic = false) {
       shadowsEnabled = enabled;
+      castDynamic = dynamic;
       applyShadowAndLod();
+    },
+    setCabinLight(on: boolean) {
+      cabinDomeLight.visible = on;
     },
     dispose() {
       dracoLoader.dispose();

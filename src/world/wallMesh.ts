@@ -114,3 +114,43 @@ export function resolveWallMesh(
     normalZ: push > 1e-6 ? (cz - posZ) / push : 0,
   };
 }
+
+/** Дистанция до ближайшей стены вдоль луча (dir нормирован) или maxDist. Без аллокаций треугольников. */
+export function raycastWallMesh(
+  mesh: WallMesh,
+  ox: number, oy: number, oz: number,
+  dx: number, dy: number, dz: number,
+  maxDist: number,
+): number {
+  const t = mesh.tris;
+  const ex = ox + dx * maxDist, ez = oz + dz * maxDist;
+  const gx1 = Math.floor(Math.max(ox, ex) / CELL), gz1 = Math.floor(Math.max(oz, ez) / CELL);
+  let best = maxDist;
+  for (let gx = Math.floor(Math.min(ox, ex) / CELL); gx <= gx1; gx++) {
+    for (let gz = Math.floor(Math.min(oz, ez) / CELL); gz <= gz1; gz++) {
+      const list = mesh.cells.get(`${gx},${gz}`);
+      if (!list) continue;
+      for (let i = 0; i < list.length; i++) {
+        const o = list[i];
+        const ay = t[o + 1], by = t[o + 4], cy = t[o + 7];
+        if (Math.max(ay, by, cy) - Math.min(ay, by, cy) < 0.5) continue; // бордюры камеру не держат
+        // Мёллер–Трумбор, двусторонний
+        const ax = t[o], az = t[o + 2];
+        const ux = t[o + 3] - ax, uy = by - ay, uz = t[o + 5] - az;
+        const vx = t[o + 6] - ax, vy = cy - ay, vz = t[o + 8] - az;
+        const px = dy * vz - dz * vy, py = dz * vx - dx * vz, pz = dx * vy - dy * vx;
+        const det = ux * px + uy * py + uz * pz;
+        if (Math.abs(det) < 1e-9) continue;
+        const sx = ox - ax, sy = oy - ay, sz = oz - az;
+        const u = (sx * px + sy * py + sz * pz) / det;
+        if (u < 0 || u > 1) continue;
+        const qx = sy * uz - sz * uy, qy = sz * ux - sx * uz, qz = sx * uy - sy * ux;
+        const v = (dx * qx + dy * qy + dz * qz) / det;
+        if (v < 0 || u + v > 1) continue;
+        const d = (vx * qx + vy * qy + vz * qz) / det;
+        if (d > 0 && d < best) best = d;
+      }
+    }
+  }
+  return best;
+}

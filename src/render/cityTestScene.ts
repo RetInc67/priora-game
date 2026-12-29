@@ -1817,6 +1817,15 @@ export async function loadGlbCityVisual(
   asphaltTexture.image.width = asphaltTexture.image.height = 1;
   let lastCullX = Number.NaN, lastCullZ = Number.NaN, lastCullDist = Number.NaN;
 
+  // Всё, что целиком за туманом, не рисуем
+  const cullList: Array<{mesh: THREE.Mesh; sphere: THREE.Sphere}> = [];
+  visual.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    obj.geometry.computeBoundingSphere();
+    obj.matrixAutoUpdate = false;
+    cullList.push({mesh: obj, sphere: obj.geometry.boundingSphere!.clone().applyMatrix4(obj.matrixWorld)});
+  });
+
   return {
     group, asphaltTexture, surfaceIndex, obstacleWorld, spawnPose,
     setShadows(enabled: boolean) {
@@ -1825,7 +1834,13 @@ export async function loadGlbCityVisual(
         if (obj instanceof THREE.Mesh) obj.castShadow = active;
       });
     },
-    updateDrawDistance() {},
+    updateDrawDistance(camX: number, camZ: number, drawDistanceM: number) {
+      for (const {mesh, sphere} of cullList) {
+        const reach = drawDistanceM + sphere.radius;
+        const dx = sphere.center.x - camX, dz = sphere.center.z - camZ;
+        mesh.visible = dx * dx + dz * dz < reach * reach;
+      }
+    },
     dispose() {
       asphaltTexture.dispose();
       const geometries = new Set<THREE.BufferGeometry>();
