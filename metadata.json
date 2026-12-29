@@ -1,6 +1,5 @@
 {
-  "name": "Lada Priora 3D — Симулятор вождения (Люксембург)",
-  "description": "Кроссплатформенный 3D-симулятор вождения Lada Priora (5-ступенчатая МКПП) в городе Люксембург на базе Three.js.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "name": "Priora · Санкт-Петербург",
+  "description": "Симулятор Lada Priora с пятиступенчатой механической коробкой передач. Three.js и WebGL 2.",
+  "requestFramePermissions": []
 }

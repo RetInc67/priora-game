@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "compression": "gzip",
+  "uncompressedBytes": 54618400,
+  "compressedBytes": 23990782,
+  "sha256": "9547557db08b459b33f6a1af3e87e81bebd924c10be062f0375e2f1d052cab30",
+  "parts": [
+    {
+      "file": "priora.part0.bin",
+      "bytes": 8388608
+    },
+    {
+      "file": "priora.part1.bin",
+      "bytes": 8388608
+    },
+    {
+      "file": "priora.part2.bin",
+      "bytes": 7213566
+    }
+  ]
+}

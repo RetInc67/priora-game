@@ -38,19 +38,14 @@ function easeInOutCubic(t: number): number {
  * 2) slide sideways along Neutral to the target lane,
  * 3) push straight forward/back into the target gear slot.
  */
-export function buildHGateSegments(
-  fromLane: number,
-  fromRow: number,
-  targetGear: GearId,
-): GateSegment[] {
+export function buildHGateSegments(fromLane: number, fromRow: number, targetGear: GearId): GateSegment[] {
   const dest = H_GATE_COORDS[targetGear];
   const segments: GateSegment[] = [];
   let curLane = fromLane;
   let curRow = fromRow;
 
   const needsLateral = Math.abs(dest.lane - curLane) > 0.02;
-  const crossingNeutralRow =
-    (curRow > 0.05 && dest.row < -0.05) || (curRow < -0.05 && dest.row > 0.05);
+  const crossingNeutralRow = (curRow > 0.05 && dest.row < -0.05) || (curRow < -0.05 && dest.row > 0.05);
 
   // Step 1: exit current gear straight into the Neutral line
   if ((needsLateral || crossingNeutralRow) && Math.abs(curRow) > 0.02) {
@@ -100,6 +95,7 @@ export class HGateShifterAnimator {
   private queue: GateSegment[] = [];
   private segElapsed = 0;
   private vibrationPhase = 0;
+  private readonly pose = {pitchX: 0, rollZ: 0, lane: 0, row: 0};
 
   // Angular throw calibrated for Lada Priora 5MT stalk (~10 cm top throw)
   private readonly maxPitchRad = 0.21; // forward/back throw around +X (+ = forward +Z)
@@ -176,11 +172,10 @@ export class HGateShifterAnimator {
       jz = Math.cos(this.vibrationPhase * 1.37) * amp;
     }
 
-    return {
-      pitchX: this.row * this.maxPitchRad + jx,
-      rollZ: this.lane * this.maxRollRad + jz,
-      lane: this.lane,
-      row: this.row,
-    };
+    this.pose.pitchX = this.row * this.maxPitchRad + jx;
+    this.pose.rollZ = this.lane * this.maxRollRad + jz;
+    this.pose.lane = this.lane;
+    this.pose.row = this.row;
+    return this.pose;
   }
 }

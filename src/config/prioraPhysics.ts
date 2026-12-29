@@ -140,7 +140,7 @@ export const PRIORA_PHYSICS = {
   },
   steering: {
     maxWheelSteerRad: 0.58, // ~33.2° средний угол поворота передних колёс
-    steeringWheelLockRad: 3.0 * Math.PI, // ~3 оборота от упора до упора (±540°)
+    steeringWheelLockRad: 6.0 * Math.PI, // ~3 оборота от упора до упора (±540°)
     steerRateRadPerSec: 1.7,
     highSpeedSteerFadeKmh: 105,
     selfAlignRate: 6.5,

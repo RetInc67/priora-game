@@ -2,6 +2,7 @@ import {PRIORA_PHYSICS} from '../config/prioraPhysics';
 import type {WorldModel} from '../world/model';
 import {
   createWorldSurfaceIndex,
+  createSurfaceSample,
   resolveBuildingCollisions,
   type DriveSurfaceType,
   type SurfaceSampler,
@@ -23,6 +24,7 @@ export interface CarInputState {
 }
 
 export interface WheelRuntimeState {
+  roadHeight: number;
   grounded: boolean;
   surfaceType: DriveSurfaceType;
   gripScale: number;
@@ -111,6 +113,8 @@ export interface CarPhysicsTelemetry {
   throttle: number;
   brake: number;
   tempReverse: boolean;
+  impactMps: number;
+  bumpM: number;
   collided: boolean;
 }
 
@@ -142,6 +146,7 @@ function clamp(v: number, lo: number, hi: number): number {
 
 function createEmptyWheel(): WheelRuntimeState {
   return {
+    roadHeight: 0,
     grounded: true,
     surfaceType: 'asphalt',
     gripScale: 1,
@@ -159,27 +164,44 @@ function createEmptyWheel(): WheelRuntimeState {
   };
 }
 
-function rotateVecByQuat(vx: number, vy: number, vz: number, q: QuatPlain): Vec3Plain {
+const basis = Array.from({length: 6}, () => ({x: 0, y: 0, z: 0}));
+const probe = createSurfaceSample();
+const flat = createWorldSurfaceIndex(null);
+function rotateVecByQuat(out: Vec3Plain, vx: number, vy: number, vz: number, q: QuatPlain): Vec3Plain {
   const tx = 2 * (q.y * vz - q.z * vy);
   const ty = 2 * (q.z * vx - q.x * vz);
   const tz = 2 * (q.x * vy - q.y * vx);
-  return {
-    x: vx + q.w * tx + (q.y * tz - q.z * ty),
-    y: vy + q.w * ty + (q.z * tx - q.x * tz),
-    z: vz + q.w * tz + (q.x * ty - q.y * tx),
-  };
+  out.x = vx + q.w * tx + (q.y * tz - q.z * ty);
+  out.y = vy + q.w * ty + (q.z * tx - q.x * tz);
+  out.z = vz + q.w * tz + (q.x * ty - q.y * tx);
+  return out;
 }
 
 function basisToQuat(
-  lx: number, ly: number, lz: number,
-  ux: number, uy: number, uz: number,
-  fx: number, fy: number, fz: number,
+  lx: number,
+  ly: number,
+  lz: number,
+  ux: number,
+  uy: number,
+  uz: number,
+  fx: number,
+  fy: number,
+  fz: number,
 ): QuatPlain {
-  const m00 = lx, m01 = ux, m02 = fx;
-  const m10 = ly, m11 = uy, m12 = fy;
-  const m20 = lz, m21 = uz, m22 = fz;
+  const m00 = lx,
+    m01 = ux,
+    m02 = fx;
+  const m10 = ly,
+    m11 = uy,
+    m12 = fy;
+  const m20 = lz,
+    m21 = uz,
+    m22 = fz;
   const trace = m00 + m11 + m22;
-  let x = 0, y = 0, z = 0, w = 1;
+  let x = 0,
+    y = 0,
+    z = 0,
+    w = 1;
   if (trace > 0) {
     const s = 0.5 / Math.sqrt(trace + 1);
     w = 0.25 / s;
@@ -295,6 +317,7 @@ export function createCarChassisState(spawn: {
   const staticRear = 0.5 * PRIORA_PHYSICS.chassis.rearWeightRatio * mass * g;
 
   for (let i = 0; i < 4; i++) {
+    wheels[i].roadHeight = spawn.y;
     wheels[i].angularVelRadPerSec = omega0;
     wheels[i].normalForceN = drop > 0.01 ? 0 : i < 2 ? staticFront : staticRear;
     wheels[i].grounded = drop <= 0.01;
@@ -345,6 +368,8 @@ export function createCarChassisState(spawn: {
       throttle: 0,
       brake: 0,
       tempReverse: false,
+      impactMps: 0,
+      bumpM: 0,
       collided: false,
     },
   };
@@ -356,14 +381,14 @@ const HALF_TRACK_FRONT = PRIORA_PHYSICS.chassis.frontTrackWidthM * 0.5;
 const HALF_TRACK_REAR = PRIORA_PHYSICS.chassis.rearTrackWidthM * 0.5;
 const Z_FRONT = L * (1 - PRIORA_PHYSICS.chassis.frontWeightRatio); // +0.9968 m
 const Z_REAR = -L * PRIORA_PHYSICS.chassis.frontWeightRatio; // -1.4952 m
-const WHEEL_MOUNTS: ReadonlyArray<{x: number; z: number; isFront: boolean}> = [
+export const WHEEL_MOUNTS: ReadonlyArray<{x: number; z: number; isFront: boolean}> = [
   {x: +HALF_TRACK_FRONT, z: Z_FRONT, isFront: true}, // FL
   {x: -HALF_TRACK_FRONT, z: Z_FRONT, isFront: true}, // FR
   {x: +HALF_TRACK_REAR, z: Z_REAR, isFront: false}, // RL
   {x: -HALF_TRACK_REAR, z: Z_REAR, isFront: false}, // RR
 ];
 
-// 10-point rigid body collision hull relative to CoG (y=0.48 m, total car height=1.42 m, length=4.35 m, width=1.68 m)
+// 14-point rigid body collision hull relative to CoG (y=0.48 m, total car height=1.42 m, length=4.35 m, width=1.68 m)
 // Covers roof corners, hood/front bumper, trunk/rear bumper, and lower side sills for accurate rollover collisions.
 const CHASSIS_HULL_POINTS: ReadonlyArray<{x: number; y: number; z: number}> = [
   {x: +0.62, y: 0.92, z: +0.52}, // roof front-left (A-pillar top)
@@ -374,6 +399,11 @@ const CHASSIS_HULL_POINTS: ReadonlyArray<{x: number; y: number; z: number}> = [
   {x: -0.76, y: 0.34, z: +1.98}, // hood / front bumper right
   {x: +0.74, y: 0.44, z: -1.96}, // trunk / rear bumper left
   {x: -0.74, y: 0.44, z: -1.96}, // trunk / rear bumper right
+  // Underside guards at both overhangs, above a passable 15 cm curb.
+  {x: +0.68, y: -0.29, z: +1.86},
+  {x: -0.68, y: -0.29, z: +1.86},
+  {x: +0.68, y: -0.29, z: -2.29},
+  {x: -0.68, y: -0.29, z: -2.29},
   {x: +0.78, y: -0.28, z: -0.18}, // lower sill mid-left
   {x: -0.78, y: -0.28, z: -0.18}, // lower sill mid-right
 ];
@@ -440,9 +470,7 @@ export function stepCarChassis(
   const R = cfg.tires.wheelRadiusM;
   const Iw = cfg.tires.wheelInertiaKgM2;
 
-  const sampler =
-    env.sampler ??
-    createWorldSurfaceIndex(env.world ?? null).sample;
+  const sampler = env.sampler ?? (env.world ? createWorldSurfaceIndex(env.world) : flat).sample;
 
   const throttle = clamp(input.throttle, 0, 1);
   const brakeTarget = clamp(input.brake, 0, 1);
@@ -459,18 +487,14 @@ export function stepCarChassis(
   }
 
   // Chassis world basis vectors (+X left, +Y up, +Z forward)
-  const axisLeft = rotateVecByQuat(1, 0, 0, state.orientation);
-  const axisUp = rotateVecByQuat(0, 1, 0, state.orientation);
-  const axisFwd = rotateVecByQuat(0, 0, 1, state.orientation);
+  const axisLeft = rotateVecByQuat(basis[0], 1, 0, 0, state.orientation);
+  const axisUp = rotateVecByQuat(basis[1], 0, 1, 0, state.orientation);
+  const axisFwd = rotateVecByQuat(basis[2], 0, 0, 1, state.orientation);
 
   const forwardSpeed =
-    state.linearVel.x * axisFwd.x +
-    state.linearVel.y * axisFwd.y +
-    state.linearVel.z * axisFwd.z;
+    state.linearVel.x * axisFwd.x + state.linearVel.y * axisFwd.y + state.linearVel.z * axisFwd.z;
   const lateralSpeed =
-    state.linearVel.x * axisLeft.x +
-    state.linearVel.y * axisLeft.y +
-    state.linearVel.z * axisLeft.z;
+    state.linearVel.x * axisLeft.x + state.linearVel.y * axisLeft.y + state.linearVel.z * axisLeft.z;
   const speedKmh = Math.hypot(forwardSpeed, lateralSpeed) * 3.6;
 
   // Steering rate limiter + speed sensitivity (EPS) + FWD torque steer on front wheelspin
@@ -487,7 +511,8 @@ export function stepCarChassis(
   }
 
   // FWD torque steer: under hard 1st/2nd-gear wheelspin or asymmetric FL/FR traction, wheel pulls slightly
-  const driveTorqueEst = env.frontAxleTorqueOverrideNm ?? state.wheels[0].forceLongN * R + state.wheels[1].forceLongN * R;
+  const driveTorqueEst =
+    env.frontAxleTorqueOverrideNm ?? state.wheels[0].forceLongN * R + state.wheels[1].forceLongN * R;
   const maxFrontSlip = Math.max(Math.abs(state.wheels[0].slipRatio), Math.abs(state.wheels[1].slipRatio));
   if (driveTorqueEst > 280 && maxFrontSlip > 0.05 && speedKmh > 1.5 && speedKmh < 75) {
     const torqueFactor = clamp((driveTorqueEst - 280) / 900, 0, 1);
@@ -497,7 +522,8 @@ export function stepCarChassis(
     const pullSign = asymSlip * 1.4 - 0.08;
     const driverHoldDamp = 1 - 0.65 * Math.min(1, Math.abs(steerInput));
     state.steerCenterRad = clamp(
-      state.steerCenterRad + pullSign * torqueFactor * spinFactor * cfg.steering.torqueSteerStrength * driverHoldDamp * dt,
+      state.steerCenterRad +
+        pullSign * torqueFactor * spinFactor * cfg.steering.torqueSteerStrength * driverHoldDamp * dt,
       -cfg.steering.maxWheelSteerRad,
       cfg.steering.maxWheelSteerRad,
     );
@@ -530,7 +556,10 @@ export function stepCarChassis(
   const staticCompR = staticLoadR / cfg.suspension.rearSpringNPerM;
 
   // 1. Sample 4-wheel suspension contact & compute spring/damper/bump-stop forces
-  let groundedCount = 0;
+  let groundedCount = 0,
+    impactMps = 0,
+    bumpM = 0;
+  let supported = 0;
   for (let i = 0; i < 4; i++) {
     const mount = WHEEL_MOUNTS[i];
     const w = state.wheels[i];
@@ -546,7 +575,12 @@ export function stepCarChassis(
     const restContactY = state.cogPosition.y + ry;
     const restContactZ = state.cogPosition.z + rz;
 
-    const surf = sampler(restContactX, restContactZ, restContactY);
+    const surf = sampler(restContactX, restContactZ, w.roadHeight, probe, 0.65);
+    // A disconnected bridge deck must never pull the car up to its height.
+    if (surf.missing) surf.height = w.roadHeight;
+    else supported++;
+    if (w.grounded) bumpM = Math.max(bumpM, Math.abs(surf.height - w.roadHeight));
+    w.roadHeight = surf.height;
     _groundHeights[i] = surf.height;
     _normals[i].x = surf.normal.x;
     _normals[i].y = surf.normal.y;
@@ -577,27 +611,20 @@ export function stepCarChassis(
       cfg.suspension.maxCompressionM + 0.03,
     );
 
-    const kSpring = mount.isFront
-      ? cfg.suspension.frontSpringNPerM
-      : cfg.suspension.rearSpringNPerM;
+    const kSpring = mount.isFront ? cfg.suspension.frontSpringNPerM : cfg.suspension.rearSpringNPerM;
     const staticComp = mount.isFront ? staticCompF : staticCompR;
     const totalComp = Math.max(0, staticComp + compFromRest);
 
     // Velocity at wheel contact point: v_cog + omega x r
-    const vwx =
-      state.linearVel.x + (state.angularVel.y * rz - state.angularVel.z * ry);
-    const vwy =
-      state.linearVel.y + (state.angularVel.z * rx - state.angularVel.x * rz);
-    const vwz =
-      state.linearVel.z + (state.angularVel.x * ry - state.angularVel.y * rx);
+    const vwx = state.linearVel.x + (state.angularVel.y * rz - state.angularVel.z * ry);
+    const vwy = state.linearVel.y + (state.angularVel.z * rx - state.angularVel.x * rz);
+    const vwz = state.linearVel.z + (state.angularVel.x * ry - state.angularVel.y * rx);
 
     const n = _normals[i];
     // Positive when wheel moves downward toward surface (compression)
     const compVel = -(vwx * n.x + vwy * n.y + vwz * n.z);
 
-    const cBump = mount.isFront
-      ? cfg.suspension.frontDamperBumpNsPerM
-      : cfg.suspension.rearDamperBumpNsPerM;
+    const cBump = mount.isFront ? cfg.suspension.frontDamperBumpNsPerM : cfg.suspension.rearDamperBumpNsPerM;
     const cRebound = mount.isFront
       ? cfg.suspension.frontDamperReboundNsPerM
       : cfg.suspension.rearDamperReboundNsPerM;
@@ -724,16 +751,11 @@ export function stepCarChassis(
     const muPeak = baseRoadMu * _gripScales[i] * loadSens;
     const maxTireForce = muPeak * fn;
 
-    const alpha = Math.atan2(
-      vLat,
-      Math.max(Math.abs(vLong), cfg.tires.relaxationSpeedMps),
-    );
+    const alpha = Math.atan2(vLat, Math.max(Math.abs(vLong), cfg.tires.relaxationSpeedMps));
     w.slipAngleRad = alpha;
 
     const lowSpeedSpeed = Math.hypot(vLong, vLat);
-    let fyNormBase =
-      -pacejkaNormalized(Math.abs(alpha) / cfg.tires.latPeakAngleRad, 0.88) *
-      Math.sign(vLat);
+    let fyNormBase = -pacejkaNormalized(Math.abs(alpha) / cfg.tires.latPeakAngleRad, 0.88) * Math.sign(vLat);
     if (lowSpeedSpeed < 0.35) {
       fyNormBase *= lowSpeedSpeed / 0.35;
     }
@@ -750,10 +772,7 @@ export function stepCarChassis(
     _fMaxTireForce[i] = maxTireForce;
     _fFyNormBase[i] = fyNormBase;
     _fRollingResTorque[i] =
-      fn *
-      cfg.chassis.rollingResistanceCoeff *
-      R *
-      clamp((w.angularVelRadPerSec * R) / 0.25, -1, 1);
+      fn * cfg.chassis.rollingResistanceCoeff * R * clamp((w.angularVelRadPerSec * R) / 0.25, -1, 1);
   }
 
   for (let s = 0; s < SPIN_SUBSTEPS; s++) {
@@ -764,11 +783,7 @@ export function stepCarChassis(
       }
       const w = state.wheels[i];
       const wheelSurfaceSpeed = w.angularVelRadPerSec * R;
-      const denom = Math.max(
-        Math.abs(_fVLong[i]),
-        Math.abs(wheelSurfaceSpeed),
-        cfg.tires.relaxationSpeedMps,
-      );
+      const denom = Math.max(Math.abs(_fVLong[i]), Math.abs(wheelSurfaceSpeed), cfg.tires.relaxationSpeedMps);
       const kappa = clamp((wheelSurfaceSpeed - _fVLong[i]) / denom, -1, 1);
       _fLastKappa[i] = kappa;
 
@@ -828,17 +843,13 @@ export function stepCarChassis(
           Math.abs(w.angularVelRadPerSec * R),
           cfg.tires.relaxationSpeedMps,
         );
-        const slope =
-          (2.145 * _fMaxTireForce[i] * R * R) / (cfg.tires.longPeakSlip * denom);
+        const slope = (2.145 * _fMaxTireForce[i] * R * R) / (cfg.tires.longPeakSlip * denom);
         alphaImp = (slope / Iw) * subDt;
       }
-      const omegaFree =
-        w.angularVelRadPerSec + ((netDriveOnWheel / Iw) * subDt) / (1 + alphaImp);
+      const omegaFree = w.angularVelRadPerSec + ((netDriveOnWheel / Iw) * subDt) / (1 + alphaImp);
       // ABS (только если включено в конфигурации; штатная ВАЗ-2170 без ABS допускает блокировку передка раньше зада)
       const absRelease =
-        cfg.brakes.absEnabled &&
-        !_fAirborne[i] &&
-        absActive(w.angularVelRadPerSec * R, _fVLong[i]);
+        cfg.brakes.absEnabled && !_fAirborne[i] && absActive(w.angularVelRadPerSec * R, _fVLong[i]);
       const maxBrakeDelta = absRelease ? 0 : (_fMaxBrake[i] / Iw) * subDt;
       if (Math.abs(omegaFree) <= maxBrakeDelta) {
         w.angularVelRadPerSec = 0;
@@ -881,12 +892,11 @@ export function stepCarChassis(
 
     if (_fLowSpeed[i] < 0.25 && Math.abs(vLat) > 1e-4) {
       const shareMass = (fn / (mass * g)) * mass;
-      const latDamp = clamp(-(shareMass * vLat) / dt * 0.35, -maxTireForce * 0.6, maxTireForce * 0.6);
+      const latDamp = clamp((-(shareMass * vLat) / dt) * 0.35, -maxTireForce * 0.6, maxTireForce * 0.6);
       fy = latDamp;
     }
 
-    const rollResistForce =
-      fn * cfg.chassis.rollingResistanceCoeff * clamp(vLong / 0.2, -1, 1);
+    const rollResistForce = fn * cfg.chassis.rollingResistanceCoeff * clamp(vLong / 0.2, -1, 1);
     const fxApplied = fx - rollResistForce;
 
     w.forceLongN = fxApplied;
@@ -968,12 +978,9 @@ export function stepCarChassis(
     const wLeftY = n.z * wFwdX - n.x * wFwdZ;
     const wLeftZ = n.x * wFwdY - n.y * wFwdX;
 
-    const vwx =
-      state.linearVel.x + (state.angularVel.y * rz - state.angularVel.z * ry);
-    const vwy =
-      state.linearVel.y + (state.angularVel.z * rx - state.angularVel.x * rz);
-    const vwz =
-      state.linearVel.z + (state.angularVel.x * ry - state.angularVel.y * rx);
+    const vwx = state.linearVel.x + (state.angularVel.y * rz - state.angularVel.z * ry);
+    const vwy = state.linearVel.y + (state.angularVel.z * rx - state.angularVel.x * rz);
+    const vwz = state.linearVel.z + (state.angularVel.x * ry - state.angularVel.y * rx);
 
     const vLong = vwx * wFwdX + vwy * wFwdY + vwz * wFwdZ;
     const vLat = vwx * wLeftX + vwy * wLeftY + vwz * wLeftZ;
@@ -983,16 +990,11 @@ export function stepCarChassis(
     const muPeak = baseRoadMu * _gripScales[i] * loadSens;
     const maxTireForce = muPeak * fn;
 
-    const alpha = Math.atan2(
-      vLat,
-      Math.max(Math.abs(vLong), cfg.tires.relaxationSpeedMps),
-    );
+    const alpha = Math.atan2(vLat, Math.max(Math.abs(vLong), cfg.tires.relaxationSpeedMps));
     w.slipAngleRad = alpha;
 
     const lowSpeedSpeed = Math.hypot(vLong, vLat);
-    let fyNormBase =
-      -pacejkaNormalized(Math.abs(alpha) / cfg.tires.latPeakAngleRad, 0.88) *
-      Math.sign(vLat);
+    let fyNormBase = -pacejkaNormalized(Math.abs(alpha) / cfg.tires.latPeakAngleRad, 0.88) * Math.sign(vLat);
     if (lowSpeedSpeed < 0.35) {
       fyNormBase *= lowSpeedSpeed / 0.35;
     }
@@ -1001,18 +1003,11 @@ export function stepCarChassis(
     let sumFy = 0;
     let lastKappa = 0;
     const rollingResTorque =
-      fn *
-      cfg.chassis.rollingResistanceCoeff *
-      R *
-      clamp((w.angularVelRadPerSec * R) / 0.25, -1, 1);
+      fn * cfg.chassis.rollingResistanceCoeff * R * clamp((w.angularVelRadPerSec * R) / 0.25, -1, 1);
 
     for (let s = 0; s < SPIN_SUBSTEPS; s++) {
       const wheelSurfaceSpeed = w.angularVelRadPerSec * R;
-      const denom = Math.max(
-        Math.abs(vLong),
-        Math.abs(wheelSurfaceSpeed),
-        cfg.tires.relaxationSpeedMps,
-      );
+      const denom = Math.max(Math.abs(vLong), Math.abs(wheelSurfaceSpeed), cfg.tires.relaxationSpeedMps);
       const kappa = clamp((wheelSurfaceSpeed - vLong) / denom, -1, 1);
       lastKappa = kappa;
 
@@ -1039,14 +1034,11 @@ export function stepCarChassis(
         Math.abs(vLong) < 0.08 &&
         Math.abs(kappa) < cfg.tires.longPeakSlip
       ) {
-        const slope =
-          (2.145 * maxTireForce * R * R) / (cfg.tires.longPeakSlip * denom);
+        const slope = (2.145 * maxTireForce * R * R) / (cfg.tires.longPeakSlip * denom);
         alphaImp = (slope / Iw) * subDt;
       }
-      const omegaFree =
-        w.angularVelRadPerSec + ((netDriveOnWheel / Iw) * subDt) / (1 + alphaImp);
-      const absRelease =
-        cfg.brakes.absEnabled && !handbrake && absActive(w.angularVelRadPerSec * R, vLong);
+      const omegaFree = w.angularVelRadPerSec + ((netDriveOnWheel / Iw) * subDt) / (1 + alphaImp);
+      const absRelease = cfg.brakes.absEnabled && !handbrake && absActive(w.angularVelRadPerSec * R, vLong);
       const maxBrakeDelta = absRelease ? 0 : (maxBrakeNm / Iw) * subDt;
       if (Math.abs(omegaFree) <= maxBrakeDelta) {
         w.angularVelRadPerSec = 0;
@@ -1070,12 +1062,11 @@ export function stepCarChassis(
 
     if (lowSpeedSpeed < 0.25 && Math.abs(vLat) > 1e-4) {
       const shareMass = (fn / (mass * g)) * mass;
-      const latDamp = clamp(-(shareMass * vLat) / dt * 0.35, -maxTireForce * 0.6, maxTireForce * 0.6);
+      const latDamp = clamp((-(shareMass * vLat) / dt) * 0.35, -maxTireForce * 0.6, maxTireForce * 0.6);
       fy = latDamp;
     }
 
-    const rollResistForce =
-      fn * cfg.chassis.rollingResistanceCoeff * clamp(vLong / 0.2, -1, 1);
+    const rollResistForce = fn * cfg.chassis.rollingResistanceCoeff * clamp(vLong / 0.2, -1, 1);
     const fxApplied = fx - rollResistForce;
 
     w.forceLongN = fxApplied;
@@ -1113,12 +1104,10 @@ export function stepCarChassis(
   // If parked flat/on hill with locked brakes & near-zero speed, snap residual micro-creep cleanly to zero
   const postSpeed = Math.hypot(state.linearVel.x, state.linearVel.y, state.linearVel.z);
   const rearLockedBoth = state.wheels[2].locked && state.wheels[3].locked;
-  const allLocked =
-    state.wheels[0].locked && state.wheels[1].locked && rearLockedBoth;
+  const allLocked = state.wheels[0].locked && state.wheels[1].locked && rearLockedBoth;
   if ((allLocked || (rearLockedBoth && throttle < 0.01)) && postSpeed < 0.04 && groundedCount >= 3) {
     const slopePullMag = Math.abs(mass * g * axisFwd.y);
-    const holdCapacity =
-      ((allLocked ? 1.0 : 0.4) * mass * g) * baseRoadMu;
+    const holdCapacity = (allLocked ? 1.0 : 0.4) * mass * g * baseRoadMu;
     if (slopePullMag < holdCapacity * 0.92) {
       state.linearVel.x *= 0.6;
       state.linearVel.z *= 0.6;
@@ -1134,25 +1123,15 @@ export function stepCarChassis(
   state.cogPosition.z += state.linearVel.z * dt;
 
   // 6. Angular dynamics in chassis local principal frame (Ix pitch, Iy yaw, Iz roll)
-  const tauLocalX =
-    totalTorqueX * axisLeft.x + totalTorqueY * axisLeft.y + totalTorqueZ * axisLeft.z;
-  const tauLocalY =
-    totalTorqueX * axisUp.x + totalTorqueY * axisUp.y + totalTorqueZ * axisUp.z;
-  const tauLocalZ =
-    totalTorqueX * axisFwd.x + totalTorqueY * axisFwd.y + totalTorqueZ * axisFwd.z;
+  const tauLocalX = totalTorqueX * axisLeft.x + totalTorqueY * axisLeft.y + totalTorqueZ * axisLeft.z;
+  const tauLocalY = totalTorqueX * axisUp.x + totalTorqueY * axisUp.y + totalTorqueZ * axisUp.z;
+  const tauLocalZ = totalTorqueX * axisFwd.x + totalTorqueY * axisFwd.y + totalTorqueZ * axisFwd.z;
 
   let wLocalX =
-    state.angularVel.x * axisLeft.x +
-    state.angularVel.y * axisLeft.y +
-    state.angularVel.z * axisLeft.z;
-  let wLocalY =
-    state.angularVel.x * axisUp.x +
-    state.angularVel.y * axisUp.y +
-    state.angularVel.z * axisUp.z;
+    state.angularVel.x * axisLeft.x + state.angularVel.y * axisLeft.y + state.angularVel.z * axisLeft.z;
+  let wLocalY = state.angularVel.x * axisUp.x + state.angularVel.y * axisUp.y + state.angularVel.z * axisUp.z;
   let wLocalZ =
-    state.angularVel.x * axisFwd.x +
-    state.angularVel.y * axisFwd.y +
-    state.angularVel.z * axisFwd.z;
+    state.angularVel.x * axisFwd.x + state.angularVel.y * axisFwd.y + state.angularVel.z * axisFwd.z;
 
   // Mild yaw damping + pitch/roll numerical stability damping
   wLocalX += ((tauLocalX - 45 * wLocalX) / cfg.chassis.inertiaPitchXKgM2) * dt;
@@ -1179,16 +1158,21 @@ export function stepCarChassis(
   normalizeQuat(state.orientation);
 
   // Recompute updated basis for ground clamp, collision, and telemetry
-  const newLeft = rotateVecByQuat(1, 0, 0, state.orientation);
-  const newUp = rotateVecByQuat(0, 1, 0, state.orientation);
-  const newFwd = rotateVecByQuat(0, 0, 1, state.orientation);
+  const newLeft = rotateVecByQuat(basis[3], 1, 0, 0, state.orientation);
+  const newUp = rotateVecByQuat(basis[4], 0, 1, 0, state.orientation);
+  const newFwd = rotateVecByQuat(basis[5], 0, 0, 1, state.orientation);
 
+  // Stop at the last supported edge instead of driving forever over missing terrain.
+  if (!supported && newUp.y > 0.6) {
+    state.cogPosition.x -= state.linearVel.x * dt;
+    state.cogPosition.z -= state.linearVel.z * dt;
+    state.linearVel.x = state.linearVel.z = 0;
+  }
+  const roadY = (_groundHeights[0] + _groundHeights[1] + _groundHeights[2] + _groundHeights[3]) * 0.25;
   // Full 3D oriented chassis/roof collision hull (relative to CoG in local +X left, +Y up, +Z forward)
   // Prevents roof, pillars, hood, trunk, or sills from penetrating the ground during rollovers.
   let maxPen = 0;
-  let bestHitNx = 0;
-  let bestHitNy = 1;
-  let bestHitNz = 0;
+
   for (let p = 0; p < CHASSIS_HULL_POINTS.length; p++) {
     const pt = CHASSIS_HULL_POINTS[p];
     const rx = newLeft.x * pt.x + newUp.x * pt.y + newFwd.x * pt.z;
@@ -1198,8 +1182,8 @@ export function stepCarChassis(
     const wy = state.cogPosition.y + ry;
     const wz = state.cogPosition.z + rz;
 
-    const surf = sampler(wx, wz, wy);
-    const pen = surf.height + 0.025 - wy;
+    const surf = sampler(wx, wz, roadY, probe, 0.85);
+    const pen = (surf.missing ? roadY : surf.height) + 0.025 - wy;
     if (pen <= 0) continue;
 
     const nx = surf.normal.x;
@@ -1207,9 +1191,6 @@ export function stepCarChassis(
     const nz = surf.normal.z;
     if (pen > maxPen) {
       maxPen = pen;
-      bestHitNx = nx;
-      bestHitNy = ny;
-      bestHitNz = nz;
     }
 
     // Contact point velocity: v + omega x r
@@ -1219,6 +1200,7 @@ export function stepCarChassis(
     const vn = vx * nx + vy * ny + vz * nz;
 
     if (vn < 0) {
+      impactMps = Math.max(impactMps, -vn);
       // Effective inverse mass along normal including angular term (isotropic approximation for stability)
       const rCrossNx = ry * nz - rz * ny;
       const rCrossNy = rz * nx - rx * nz;
@@ -1258,18 +1240,17 @@ export function stepCarChassis(
     }
   }
   if (maxPen > 0) {
-    state.cogPosition.x += bestHitNx * maxPen;
-    state.cogPosition.y += bestHitNy * maxPen;
-    state.cogPosition.z += bestHitNz * maxPen;
-    if (state.linearVel.y < 0 && bestHitNy > 0.5) state.linearVel.y *= 0.25;
+    state.cogPosition.y += maxPen;
+    if (state.linearVel.y < 0) state.linearVel.y *= 0.25;
   }
 
   // 7. Static building footprint collisions
   let collided = false;
   if (env.world) {
+    const center = (Z_FRONT + Z_REAR) * 0.5;
     const col = resolveBuildingCollisions(
-      state.cogPosition.x,
-      state.cogPosition.z,
+      state.cogPosition.x + center * newFwd.x,
+      state.cogPosition.z + center * newFwd.z,
       newFwd.x,
       newFwd.z,
       newLeft.x,
@@ -1277,7 +1258,7 @@ export function stepCarChassis(
       cfg.chassis.widthM * 0.5,
       cfg.chassis.lengthM * 0.5,
       env.world,
-      state.cogPosition.y - cfg.chassis.cogHeightM,
+      Math.max(roadY, state.cogPosition.y - cfg.chassis.cogHeightM),
     );
     if (col.hit) {
       collided = true;
@@ -1285,12 +1266,13 @@ export function stepCarChassis(
       state.cogPosition.z += col.pushZ;
       const vn = state.linearVel.x * col.normalX + state.linearVel.z * col.normalZ;
       if (vn < 0) {
-        const bounce = vn < -2.5 ? 1.15 : 1.0;
+        impactMps = Math.max(impactMps, -vn);
+        const bounce = vn < -2.5 ? 1.08 : 1.0;
         state.linearVel.x -= col.normalX * vn * bounce;
         state.linearVel.z -= col.normalZ * vn * bounce;
         // Трение пропорционально силе удара: скольжение вдоль стены не останавливает машину
         const speed = Math.hypot(state.linearVel.x, state.linearVel.z);
-        const loss = Math.min(speed, -vn * 0.15);
+        const loss = Math.min(speed * 0.15, -vn * 0.09);
         if (speed > 1e-6) {
           state.linearVel.x *= 1 - loss / speed;
           state.linearVel.z *= 1 - loss / speed;
@@ -1301,20 +1283,49 @@ export function stepCarChassis(
     }
   }
 
+  // Re-probe after integration AND wall correction. Excess beyond the bump stop
+  // lifts the chassis, not just the rubber. Keep real droop when airborne.
+  if (newUp.y > 0.5) {
+    let lift = 0;
+    const stop = cfg.suspension.maxCompressionM;
+    for (let i = 0; i < 4; i++) {
+      const m = WHEEL_MOUNTS[i],
+        w = state.wheels[i];
+      const x = state.cogPosition.x + newLeft.x * m.x + newFwd.x * m.z - newUp.x * cogH;
+      const y = state.cogPosition.y + newLeft.y * m.x + newFwd.y * m.z - newUp.y * cogH;
+      const z = state.cogPosition.z + newLeft.z * m.x + newFwd.z * m.z - newUp.z * cogH;
+      const sample = sampler(x, z, w.roadHeight, probe, 0.65);
+      if (!sample.missing) {
+        if (w.grounded) bumpM = Math.max(bumpM, Math.abs(sample.height - w.roadHeight));
+        w.roadHeight = sample.height;
+      }
+      const overlap = w.roadHeight - y;
+      _compFromRest[i] = overlap;
+      lift = Math.max(lift, overlap - stop * newUp.y);
+    }
+    if (lift > 0) {
+      state.cogPosition.y += lift;
+      if (state.linearVel.y < -2) impactMps = Math.max(impactMps, -state.linearVel.y);
+      state.linearVel.y = Math.max(0, state.linearVel.y);
+    }
+    for (let i = 0; i < 4; i++) {
+      state.wheels[i].visualTravelOffsetM = clamp(
+        (_compFromRest[i] - lift) / newUp.y,
+        -cfg.suspension.maxDroopM,
+        stop,
+      );
+    }
+  }
+
   // Update visual root origin (CoG minus cogHeight along local +Y)
   state.rootPosition.x = state.cogPosition.x - newUp.x * cogH;
   state.rootPosition.y = state.cogPosition.y - newUp.y * cogH;
   state.rootPosition.z = state.cogPosition.z - newUp.z * cogH;
 
   // 8. Telemetry update
-  const vFwdPost =
-    state.linearVel.x * newFwd.x +
-    state.linearVel.y * newFwd.y +
-    state.linearVel.z * newFwd.z;
+  const vFwdPost = state.linearVel.x * newFwd.x + state.linearVel.y * newFwd.y + state.linearVel.z * newFwd.z;
   const vLatPost =
-    state.linearVel.x * newLeft.x +
-    state.linearVel.y * newLeft.y +
-    state.linearVel.z * newLeft.z;
+    state.linearVel.x * newLeft.x + state.linearVel.y * newLeft.y + state.linearVel.z * newLeft.z;
 
   const accelLong = (ax * newFwd.x + ay * newFwd.y + az * newFwd.z) / g;
   const accelLat = (ax * newLeft.x + ay * newLeft.y + az * newLeft.z) / g;
@@ -1328,7 +1339,7 @@ export function stepCarChassis(
   const rollRad = Math.asin(clamp(newLeft.y, -1, 1));
   const yawRad = Math.atan2(-newFwd.z, newFwd.x);
 
-  const steerRatio = cfg.steering.steeringWheelLockRad * 0.5 / cfg.steering.maxWheelSteerRad;
+  const steerRatio = (cfg.steering.steeringWheelLockRad * 0.5) / cfg.steering.maxWheelSteerRad;
   const t = state.telemetry;
   t.speedMps = Math.hypot(vFwdPost, vLatPost);
   t.speedKmh = t.speedMps * 3.6;
@@ -1359,5 +1370,7 @@ export function stepCarChassis(
   t.throttle = throttle;
   t.brake = state.brakeApplied;
   t.tempReverse = tempReverse;
+  t.impactMps = impactMps;
+  t.bumpM = bumpM;
   t.collided = collided;
 }

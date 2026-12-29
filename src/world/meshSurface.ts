@@ -1,49 +1,67 @@
-import * as THREE from 'three';
+import {createSurfaceSample} from './surface';
 import type {DriveSurfaceType, SurfaceSample, WorldSurfaceIndex} from './surface';
 import {surfaceHeight} from './terrain';
 
 export interface SurfaceTriangle {
-  ax: number; ay: number; az: number;
-  bx: number; by: number; bz: number;
-  cx: number; cy: number; cz: number;
-  minX: number; maxX: number; minZ: number; maxZ: number;
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  cx: number;
+  cy: number;
+  cz: number;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
   surfaceType: DriveSurfaceType;
   gripScale: number;
-  normalX: number; normalY: number; normalZ: number;
+  normalX: number;
+  normalY: number;
+  normalZ: number;
 }
 
 export function createTriangleRecord(
-  ax: number, ay: number, az: number,
-  bx: number, by: number, bz: number,
-  cx: number, cy: number, cz: number,
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+  cx: number,
+  cy: number,
+  cz: number,
   surfaceType: DriveSurfaceType,
   gripScale: number,
 ): SurfaceTriangle | null {
-  const ab = new THREE.Vector3(bx - ax, by - ay, bz - az);
-  const ac = new THREE.Vector3(cx - ax, cy - ay, cz - az);
-  const n = new THREE.Vector3().crossVectors(ab, ac);
-  if (n.lengthSq() < 1e-10) return null;
-  n.normalize();
-  if (n.y < 0) n.negate();
+  const nx = (by - ay) * (cz - az) - (bz - az) * (cy - ay);
+  const ny = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+  const nz = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  const len = Math.hypot(nx, ny, nz);
+  if (len < 1e-5 || Math.abs(ny) < len * 0.65) return null;
+  const inv = Math.sign(ny) / len;
   return {
-    ax, ay, az, bx, by, bz, cx, cy, cz,
-    minX: Math.min(ax, bx, cx), maxX: Math.max(ax, bx, cx),
-    minZ: Math.min(az, bz, cz), maxZ: Math.max(az, bz, cz),
-    surfaceType, gripScale,
-    normalX: n.x, normalY: n.y, normalZ: n.z,
+    ax,
+    ay,
+    az,
+    bx,
+    by,
+    bz,
+    cx,
+    cy,
+    cz,
+    minX: Math.min(ax, bx, cx),
+    maxX: Math.max(ax, bx, cx),
+    minZ: Math.min(az, bz, cz),
+    maxZ: Math.max(az, bz, cz),
+    surfaceType,
+    gripScale,
+    normalX: nx * inv,
+    normalY: ny * inv,
+    normalZ: nz * inv,
   };
-}
-
-function barycentricXZ(t: SurfaceTriangle, x: number, z: number): [number, number, number] | null {
-  const v0x = t.bx - t.ax, v0z = t.bz - t.az;
-  const v1x = t.cx - t.ax, v1z = t.cz - t.az;
-  const v2x = x - t.ax, v2z = z - t.az;
-  const den = v0x * v1z - v1x * v0z;
-  if (Math.abs(den) < 1e-10) return null;
-  const b = (v2x * v1z - v1x * v2z) / den;
-  const c = (v0x * v2z - v2x * v0z) / den;
-  const a = 1 - b - c;
-  return a >= -1e-5 && b >= -1e-5 && c >= -1e-5 ? [a, b, c] : null;
 }
 
 export function createMeshSurfaceIndex(
@@ -56,42 +74,62 @@ export function createMeshSurfaceIndex(
   const cellKey = (ix: number, iz: number) => (ix + 32768) * 65536 + (iz + 32768);
   const key = (x: number, z: number) => cellKey(Math.floor(x / cellSize), Math.floor(z / cellSize));
   for (const tri of triangles) {
-    const x0 = Math.floor(tri.minX / cellSize), x1 = Math.floor(tri.maxX / cellSize);
-    const z0 = Math.floor(tri.minZ / cellSize), z1 = Math.floor(tri.maxZ / cellSize);
-    for (let ix = x0; ix <= x1; ix++) for (let iz = z0; iz <= z1; iz++) {
-      const k = cellKey(ix, iz);
-      let bucket = cells.get(k);
-      if (!bucket) cells.set(k, bucket = []);
-      bucket.push(tri);
-    }
+    const x0 = Math.floor(tri.minX / cellSize),
+      x1 = Math.floor(tri.maxX / cellSize);
+    const z0 = Math.floor(tri.minZ / cellSize),
+      z1 = Math.floor(tri.maxZ / cellSize);
+    for (let ix = x0; ix <= x1; ix++)
+      for (let iz = z0; iz <= z1; iz++) {
+        const k = cellKey(ix, iz);
+        let bucket = cells.get(k);
+        if (!bucket) cells.set(k, (bucket = []));
+        bucket.push(tri);
+      }
   }
   const fallback = options.fallbackHeight;
-  const sample = (x: number, z: number, referenceY?: number): SurfaceSample => {
+  // The caller can supply its own result for the 120 Hz suspension and hull probes.
+  const sample = (
+    x: number,
+    z: number,
+    referenceY?: number,
+    out = createSurfaceSample(),
+    maxStepM = Infinity,
+  ): SurfaceSample => {
     const candidates = cells.get(key(x, z));
     let best: SurfaceTriangle | undefined;
-    let bestHeight = 0;
-    let bestScore = Infinity;
-    if (candidates) for (const tri of candidates) {
-      const weights = barycentricXZ(tri, x, z);
-      if (!weights) continue;
-      const h = weights[0] * tri.ay + weights[1] * tri.by + weights[2] * tri.cy;
-      const score = referenceY === undefined ? -h : Math.abs(h - referenceY);
-      if (score < bestScore) { best = tri; bestHeight = h; bestScore = score; }
-    }
-    if (best) return {
-      height: bestHeight,
-      normal: {x: best.normalX, y: best.normalY, z: best.normalZ},
-      surfaceType: best.surfaceType,
-      gripScale: best.gripScale,
-    };
-    // Нет дороги под точкой: не подставляем землю на высоте 0, она выше асфальта
-    // и подбрасывает машину как невидимое препятствие.
-    return {
-      height: fallback ?? (referenceY === undefined ? surfaceHeight(x, z) : referenceY - 0.6),
-      normal: {x: 0, y: 1, z: 0},
-      surfaceType: 'terrain',
-      gripScale: 0.78,
-    };
+    let height = -Infinity,
+      score = Infinity;
+    if (candidates)
+      for (let i = 0; i < candidates.length; i++) {
+        const t = candidates[i];
+        if (x < t.minX - 0.001 || x > t.maxX + 0.001 || z < t.minZ - 0.001 || z > t.maxZ + 0.001) continue;
+        const dx = x - t.ax,
+          dz = z - t.az,
+          ux = t.bx - t.ax,
+          uz = t.bz - t.az,
+          vx = t.cx - t.ax,
+          vz = t.cz - t.az;
+        const inv = 1 / (ux * vz - vx * uz);
+        const b = (dx * vz - dz * vx) * inv,
+          c = (dz * ux - dx * uz) * inv;
+        if (b < -1e-5 || c < -1e-5 || b + c > 1.00001) continue;
+        const h = t.ay + b * (t.by - t.ay) + c * (t.cy - t.ay);
+        // Prefer the upper layer of overlapping road/kerb faces, but stay on our bridge deck.
+        const cost = referenceY === undefined ? -h : Math.abs(h - referenceY);
+        if (cost > maxStepM) continue;
+        if (best && (Math.abs(h - height) < 0.22 ? h <= height : cost >= score)) continue;
+        best = t;
+        height = h;
+        score = cost;
+      }
+    out.missing = !best && fallback === undefined;
+    out.height = best ? height : (fallback ?? referenceY ?? surfaceHeight(x, z));
+    out.normal.x = best?.normalX ?? 0;
+    out.normal.y = best?.normalY ?? 1;
+    out.normal.z = best?.normalZ ?? 0;
+    out.surfaceType = best?.surfaceType ?? 'terrain';
+    out.gripScale = best?.gripScale ?? 0.78;
+    return out;
   };
   return {sample, streetNameAt: () => options.streetName ?? 'Городская сеть'};
 }

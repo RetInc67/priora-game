@@ -4,7 +4,8 @@ import {DRACOLoader} from 'three/addons/loaders/DRACOLoader.js';
 import {gunzipSync} from 'three/addons/libs/fflate.module.js';
 import {PRIORA_PHYSICS, type GearId} from '../config/prioraPhysics';
 import type {PrioraLodTier} from '../config/qualityPresets';
-import type {CarChassisState} from '../physics/carChassis';
+import {disposeTree} from './dispose';
+import {WHEEL_MOUNTS, type CarChassisState} from '../physics/carChassis';
 import {HGateShifterAnimator} from './shifterAnimator';
 
 export interface PrioraWheelRig {
@@ -41,12 +42,7 @@ export interface PrioraVehicleAsset {
   triangleCountFull: number;
   triangleCountActive: number;
   applyChassisPose: (state: CarChassisState) => void;
-  updateInteriorControls: (
-    steerNorm: number,
-    gear: GearId,
-    dt: number,
-    vibrationIntensity?: number,
-  ) => void;
+  updateInteriorControls: (steerNorm: number, gear: GearId, dt: number, vibrationIntensity?: number) => void;
   setHeadlights: (on: boolean) => void;
   setBrakeLights: (intensity: number) => void;
   setLod: (tier: PrioraLodTier) => void;
@@ -56,8 +52,7 @@ export interface PrioraVehicleAsset {
 }
 
 // Measured from public/models/priora.glb node 115 matrix; +Math.PI aligns car FRONT (hood/grille) to +Z
-const GLB_YAW_OFFSET_RAD =
-  Math.atan2(0.44812976127128445, 0.8939685212930831) + Math.PI;
+const GLB_YAW_OFFSET_RAD = Math.atan2(0.44812976127128445, 0.8939685212930831) + Math.PI;
 
 function upgradeMaterialToPBR(
   mat: THREE.Material,
@@ -298,7 +293,10 @@ function applyRearGlassTint(mesh: THREE.Mesh): void {
 
   material.onBeforeCompile = (shader) => {
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float aGlassZone;\nvarying float vGlassZone;')
+      .replace(
+        '#include <common>',
+        '#include <common>\nattribute float aGlassZone;\nvarying float vGlassZone;',
+      )
       .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGlassZone = aGlassZone;');
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', '#include <common>\nvarying float vGlassZone;')
@@ -330,11 +328,7 @@ function countGeometryTriangles(geom: THREE.BufferGeometry): number {
  */
 function extractConnectedComponents(
   mesh: THREE.Mesh,
-  predicate: (info: {
-    vertCount: number;
-    min: THREE.Vector3;
-    max: THREE.Vector3;
-  }) => boolean,
+  predicate: (info: {vertCount: number; min: THREE.Vector3; max: THREE.Vector3}) => boolean,
 ): THREE.BufferGeometry | null {
   const geom = mesh.geometry;
   const posAttr = geom.getAttribute('position');
@@ -371,13 +365,14 @@ function extractConnectedComponents(
     if (ra !== rb) parent[ra] = rb;
   };
 
-  const vmap = new Map<string, number>();
+  const vmap = new Map<number, number>();
   for (let i = 0; i < nv; i++) {
     vtx.fromBufferAttribute(posAttr, i).applyMatrix4(mw);
     alignedX[i] = vtx.x;
     alignedY[i] = vtx.y;
     alignedZ[i] = vtx.z;
-    const key = `${Math.round(vtx.x * 1000)},${Math.round(vtx.y * 1000)},${Math.round(vtx.z * 1000)}`;
+    const key =
+      (Math.round(vtx.x * 1000) * 16384 + Math.round(vtx.y * 1000)) * 16384 + Math.round(vtx.z * 1000);
     const prev = vmap.get(key);
     if (prev !== undefined) uni(prev, i);
     else vmap.set(key, i);
@@ -391,10 +386,7 @@ function extractConnectedComponents(
     uni(a, c);
   }
 
-  const comps = new Map<
-    number,
-    {vertCount: number; min: THREE.Vector3; max: THREE.Vector3}
-  >();
+  const comps = new Map<number, {vertCount: number; min: THREE.Vector3; max: THREE.Vector3}>();
   for (let i = 0; i < nv; i++) {
     const r = find(i);
     let info = comps.get(r);
@@ -461,7 +453,7 @@ function extractConnectedComponents(
     for (let i = 0; i < compactVerts.length; i++) {
       const o = compactVerts[i];
       for (let k = 0; k < itemSize; k++) {
-        outArr[i * itemSize + k] = src.array[o * itemSize + k];
+        outArr[i * itemSize + k] = src.getComponent(o, k);
       }
     }
     extracted.setAttribute(attrName, new THREE.BufferAttribute(outArr, itemSize, src.normalized));
@@ -489,9 +481,7 @@ async function gunzipBuffer(compressed: Uint8Array): Promise<ArrayBuffer> {
   if (typeof DecompressionStream === 'function') {
     try {
       const ds = new DecompressionStream('gzip');
-      const copy = new Uint8Array(compressed.byteLength);
-      copy.set(compressed);
-      const stream = new Blob([copy]).stream().pipeThrough(ds);
+      const stream = new Blob([compressed as Uint8Array<ArrayBuffer>]).stream().pipeThrough(ds);
       return await new Response(stream).arrayBuffer();
     } catch {
       // Fallback to fflate JS gunzip if browser stream fails
@@ -565,29 +555,33 @@ export async function loadPrioraModel(options: {
 
   const loader = new GLTFLoader();
   const dracoLoader = new DRACOLoader();
-  dracoLoader.setDecoderPath('/draco/');
+  dracoLoader.setDecoderPath(import.meta.env.BASE_URL + 'draco/');
   loader.setDRACOLoader(dracoLoader);
   let gltf: import('three/addons/loaders/GLTFLoader.js').GLTF;
 
-  if (!fallbackUrl || options.manifestUrl) {
-    const glbBuffer = await fetchChunkedGlbArrayBuffer(manifestUrl, options.onProgress);
-    const basePath = manifestUrl.slice(0, manifestUrl.lastIndexOf('/') + 1);
-    gltf = await new Promise((resolve, reject) => {
-      loader.parse(glbBuffer, basePath, resolve, reject);
-    });
-  } else {
-    gltf = await new Promise((resolve, reject) => {
-      loader.load(
-        fallbackUrl,
-        resolve,
-        (ev) => {
-          if (ev.total > 0 && options.onProgress) {
-            options.onProgress(Math.min(1, ev.loaded / ev.total));
-          }
-        },
-        reject,
-      );
-    });
+  try {
+    if (!fallbackUrl || options.manifestUrl) {
+      const glbBuffer = await fetchChunkedGlbArrayBuffer(manifestUrl, options.onProgress);
+      const basePath = manifestUrl.slice(0, manifestUrl.lastIndexOf('/') + 1);
+      gltf = await new Promise((resolve, reject) => {
+        loader.parse(glbBuffer, basePath, resolve, reject);
+      });
+    } else {
+      gltf = await new Promise((resolve, reject) => {
+        loader.load(
+          fallbackUrl,
+          resolve,
+          (ev) => {
+            if (ev.total > 0 && options.onProgress) {
+              options.onProgress(Math.min(1, ev.loaded / ev.total));
+            }
+          },
+          reject,
+        );
+      });
+    }
+  } finally {
+    dracoLoader.dispose();
   }
 
   // Rotate raw GLTF root by +GLB_YAW_OFFSET_RAD so front points along +Z, left +X, right -X
@@ -638,7 +632,7 @@ export async function loadPrioraModel(options: {
     // Identify whether mesh belongs to the body parent group (19 meshes) or wheel assemblies (56 meshes)
     const matName = Array.isArray(obj.material)
       ? obj.material.map((m) => m.name).join(',')
-      : obj.material?.name ?? '';
+      : (obj.material?.name ?? '');
     const isWheelOrBrake =
       /pneu|CRBN_JANTE|Light_iron|Dark_metal|visse|plaquette_de_frein|Bling_Bling_chrom|Default_Material|Material\.0/i.test(
         matName,
@@ -720,15 +714,14 @@ export async function loadPrioraModel(options: {
   let tireRadiusAligned = 0.301;
   for (const mesh of wheelMeshes) {
     const matName = Array.isArray(mesh.material)
-      ? mesh.material[0]?.name ?? ''
-      : mesh.material?.name ?? '';
+      ? (mesh.material[0]?.name ?? '')
+      : (mesh.material?.name ?? '');
     if (!/pneu/i.test(matName)) continue;
     tireMeshes.push(mesh);
     computeMeshVertexBox(mesh, _box);
     _box.getCenter(_center);
     _box.getSize(_size);
-    const corner: CornerKey =
-      _center.z >= 0 ? (_center.x >= 0 ? 'FL' : 'FR') : _center.x >= 0 ? 'RL' : 'RR';
+    const corner: CornerKey = _center.z >= 0 ? (_center.x >= 0 ? 'FL' : 'FR') : _center.x >= 0 ? 'RL' : 'RR';
     cornerCenters[corner].copy(_center);
     tireRadiusAligned = _size.y * 0.5;
     if (corner === 'FR') {
@@ -808,8 +801,8 @@ export async function loadPrioraModel(options: {
     triangleCountFull += tris;
     bodyGroup.attach(mesh);
     const matName = Array.isArray(mesh.material)
-      ? mesh.material[0]?.name ?? ''
-      : mesh.material?.name ?? '';
+      ? (mesh.material[0]?.name ?? '')
+      : (mesh.material?.name ?? '');
     if (/Car_Paint|Black_Plastic/i.test(matName)) {
       bodyShadowMeshes.push(mesh);
     }
@@ -823,12 +816,14 @@ export async function loadPrioraModel(options: {
   // into dedicated animated pivot groups measured directly in aligned car space (+X left, +Y up, +Z forward).
   const steeringWheelPivot = new THREE.Group();
   steeringWheelPivot.name = 'steeringWheelPivot';
-  steeringWheelPivot.position.set(0.3366, 0.2305, 0.4402);
+  // Centre of the outer ring fitted in aligned GLB coordinates, before
+  // scaling to metres. attach() preserves each component's neutral transform.
+  steeringWheelPivot.position.set(0.336594, 0.23475, 0.42839);
   bodyGroup.add(steeringWheelPivot);
 
   const shifterPivot = new THREE.Group();
   shifterPivot.name = 'shifterPivot';
-  shifterPivot.position.set(-0.004, -0.142, 0.410);
+  shifterPivot.position.set(-0.004, -0.142, 0.41);
   bodyGroup.add(shifterPivot);
 
   alignedStage.updateMatrixWorld(true);
@@ -894,9 +889,7 @@ export async function loadPrioraModel(options: {
   const extractedMeshes: THREE.Mesh[] = [];
   for (const mesh of bodyMeshSet) {
     if (mesh.name === 'Object_121' || mesh.name === 'Object_117') {
-      const partGeom = extractConnectedComponents(mesh, (info) =>
-        isSteeringComponent(mesh.name, info),
-      );
+      const partGeom = extractConnectedComponents(mesh, (info) => isSteeringComponent(mesh.name, info));
       if (partGeom) {
         const partMesh = new THREE.Mesh(partGeom, mesh.material);
         partMesh.name = `${mesh.name}_steering`;
@@ -909,9 +902,7 @@ export async function loadPrioraModel(options: {
       }
     }
     if (mesh.name === 'Object_122' || mesh.name === 'Object_116') {
-      const partGeom = extractConnectedComponents(mesh, (info) =>
-        isShifterComponent(mesh.name, info),
-      );
+      const partGeom = extractConnectedComponents(mesh, (info) => isShifterComponent(mesh.name, info));
       if (partGeom) {
         const partMesh = new THREE.Mesh(partGeom, mesh.material);
         partMesh.name = `${mesh.name}_shifter`;
@@ -926,8 +917,9 @@ export async function loadPrioraModel(options: {
   }
   for (const m of extractedMeshes) bodyMeshSet.add(m);
 
-  // Keep steering wheel centered cleanly in front of the instrument cluster/column (+0.6 cm fine adjustment)
-  steeringWheelPivot.position.y += 0.006;
+  if (steeringWheelPivot.children.length !== 2) {
+    throw new Error('В модели Priora не найдены обод и ступица руля');
+  }
   alignedStage.updateMatrixWorld(true);
 
   // Un-rotate and re-center FR meshes cleanly around frRawCenter -> frIdealCenter
@@ -957,8 +949,8 @@ export async function loadPrioraModel(options: {
       triangleCountFull += tris;
 
       const matName = Array.isArray(mesh.material)
-        ? mesh.material[0]?.name ?? ''
-        : mesh.material?.name ?? '';
+        ? (mesh.material[0]?.name ?? '')
+        : (mesh.material?.name ?? '');
       const isCaliper = /plaquette_de_frein/i.test(matName);
       const isMicroDetail = /visse|plaquette_de_frein/i.test(matName);
       if (isMicroDetail) microDetailMeshes.push(mesh);
@@ -1005,7 +997,8 @@ export async function loadPrioraModel(options: {
   wheelRR.getWorldPosition(rrWorld);
 
   const xCenterOffset = (flWorld.x + frWorld.x + rlWorld.x + rrWorld.x) * 0.25;
-  const zCenterOffset = (flWorld.z + frWorld.z + rlWorld.z + rrWorld.z) * 0.25;
+  // The simulation's origin is the CoG projection, not the midpoint between axles.
+  const zCenterOffset = (flWorld.z + frWorld.z) * 0.5 - WHEEL_MOUNTS[0].z;
   const yGroundLift = -tireMinY;
 
   alignedStage.position.set(-xCenterOffset, yGroundLift, -zCenterOffset);
@@ -1023,8 +1016,8 @@ export async function loadPrioraModel(options: {
   for (const mesh of Array.from(bodyMeshSet)) {
     applyRearGlassTint(mesh);
     const matName = Array.isArray(mesh.material)
-      ? mesh.material[0]?.name ?? ''
-      : mesh.material?.name ?? '';
+      ? (mesh.material[0]?.name ?? '')
+      : (mesh.material?.name ?? '');
 
     // Debadge overlapping rear trunk emblems/letters (LADA / PRIORA / crooked emblem)
     // while keeping the horizontal chrome trunk molding strip above the license plate.
@@ -1058,10 +1051,8 @@ export async function loadPrioraModel(options: {
     }
   }
 
-  const wheelbaseActual =
-    (flWorld.z + frWorld.z) * 0.5 - (rlWorld.z + rrWorld.z) * 0.5;
-  const trackWidthActual =
-    ((flWorld.x - frWorld.x) + (rlWorld.x - rrWorld.x)) * 0.5;
+  const wheelbaseActual = (flWorld.z + frWorld.z) * 0.5 - (rlWorld.z + rrWorld.z) * 0.5;
+  const trackWidthActual = (flWorld.x - frWorld.x + (rlWorld.x - rrWorld.x)) * 0.5;
   const wheelRadiusVisual = tireRadiusAligned * scaleToMeters;
 
   // Interior anchor coordinates in Priora root space (+X left, +Y up, +Z forward)
@@ -1074,7 +1065,7 @@ export async function loadPrioraModel(options: {
     driverEyeLocal: new THREE.Vector3(steeringAnchorLocal.x, 1.1, steeringAnchorLocal.z - 0.62),
     steeringAnchorLocal,
     shifterAnchorLocal,
-    dashAnchorLocal: new THREE.Vector3(steeringAnchorLocal.x, 0.90, steeringAnchorLocal.z + 0.25),
+    dashAnchorLocal: new THREE.Vector3(steeringAnchorLocal.x, 0.9, steeringAnchorLocal.z + 0.25),
     pedalsAnchorLocal: new THREE.Vector3(steeringAnchorLocal.x, 0.34, steeringAnchorLocal.z + 0.28),
     wheelRadiusVisual,
     wheelbaseActual,
@@ -1136,8 +1127,12 @@ export async function loadPrioraModel(options: {
   const hlSpriteL = new THREE.Sprite(hlGlowMat);
   const hlSpriteR = new THREE.Sprite(hlGlowMat);
   // Placed symmetrically snug inside measured Car_windshield_glass headlamp centers
-  const hlPosL = new THREE.Vector3(0.62, 0.026, 1.87).multiplyScalar(scaleToMeters).add(alignedStage.position);
-  const hlPosR = new THREE.Vector3(-0.559, 0.026, 1.87).multiplyScalar(scaleToMeters).add(alignedStage.position);
+  const hlPosL = new THREE.Vector3(0.62, 0.026, 1.87)
+    .multiplyScalar(scaleToMeters)
+    .add(alignedStage.position);
+  const hlPosR = new THREE.Vector3(-0.559, 0.026, 1.87)
+    .multiplyScalar(scaleToMeters)
+    .add(alignedStage.position);
   hlSpriteL.position.set(hlPosL.x, hlPosL.y + 0.008, hlPosL.z + 0.015);
   hlSpriteR.position.set(hlPosR.x, hlPosR.y + 0.008, hlPosR.z + 0.015);
   hlSpriteL.scale.set(0.38, 0.28, 1);
@@ -1161,15 +1156,20 @@ export async function loadPrioraModel(options: {
   };
   syncLightEmissives();
 
-  // Exact measured steering column unit axis pointing toward the driver (tilt = 17.60 deg)
+  // Exact measured steering column unit axis pointing toward the driver (rim plane fit, tilt = 20.63 deg)
   // Right-hand rule: +angle rotates top (+Y) toward +X (driver's LEFT = counter-clockwise).
-  const _steerAxis = new THREE.Vector3(0, 0.3172, -1).normalize();
+  const _steerAxis = new THREE.Vector3(0, 0.35236, -0.93586).normalize();
   const _steerQuat = new THREE.Quaternion();
   const _shifterEuler = new THREE.Euler(0, 0, 0, 'ZXY');
   const maxSteeringHalfRad = PRIORA_PHYSICS.steering.steeringWheelLockRad * 0.5; // ±540° (3 turns lock-to-lock)
-  let smoothedSteerNorm = 0;
+
   const shifterAnim = new HGateShifterAnimator('N');
 
+  const hubs = [steerFL, steerFR, hubRL, hubRR];
+  for (let i = 0; i < 4; i++) {
+    hubs[i].position.x = (WHEEL_MOUNTS[i].x + xCenterOffset) / scaleToMeters;
+    hubs[i].position.z = (WHEEL_MOUNTS[i].z + zCenterOffset) / scaleToMeters;
+  }
   const restWheelY = {
     FL: steerFL.position.y,
     FR: steerFR.position.y,
@@ -1220,12 +1220,7 @@ export async function loadPrioraModel(options: {
     triangleCountActive: countActiveTriangles(),
     applyChassisPose(state: CarChassisState) {
       root.position.set(state.rootPosition.x, state.rootPosition.y, state.rootPosition.z);
-      root.quaternion.set(
-        state.orientation.x,
-        state.orientation.y,
-        state.orientation.z,
-        state.orientation.w,
-      );
+      root.quaternion.set(state.orientation.x, state.orientation.y, state.orientation.z, state.orientation.w);
       steerFL.rotation.y = state.wheels[0].steerAngleRad;
       steerFR.rotation.y = state.wheels[1].steerAngleRad;
 
@@ -1239,16 +1234,10 @@ export async function loadPrioraModel(options: {
       wheelRL.rotation.x = state.wheels[2].spinAngleRad;
       wheelRR.rotation.x = state.wheels[3].spinAngleRad;
     },
-    updateInteriorControls(
-      steerNorm: number,
-      gear: GearId,
-      dt: number,
-      vibrationIntensity = 0,
-    ) {
+    updateInteriorControls(steerNorm: number, gear: GearId, dt: number, vibrationIntensity = 0) {
       const clampedSteer = Math.max(-1, Math.min(1, steerNorm));
-      const alpha = 1 - Math.exp(-Math.max(0, dt) * 12);
-      smoothedSteerNorm += (clampedSteer - smoothedSteerNorm) * alpha;
-      _steerQuat.setFromAxisAngle(_steerAxis, smoothedSteerNorm * maxSteeringHalfRad);
+      // Already smoothed by steering rate, caster and render interpolation.
+      _steerQuat.setFromAxisAngle(_steerAxis, clampedSteer * maxSteeringHalfRad);
       steeringWheelPivot.quaternion.copy(_steerQuat);
 
       shifterAnim.setTargetGear(gear);
@@ -1281,19 +1270,8 @@ export async function loadPrioraModel(options: {
       cabinDomeLight.visible = on;
     },
     dispose() {
-      dracoLoader.dispose();
-      hlGlowTex.dispose();
-      hlGlowMat.dispose();
-      root.traverse((obj) => {
-        if (obj instanceof THREE.Mesh) {
-          obj.geometry.dispose();
-          if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => m.dispose());
-          } else {
-            obj.material.dispose();
-          }
-        }
-      });
+      disposeTree(root, [...upgradedMatCache.keys(), ...upgradedMatCache.values(), frontSplitOpticMat]);
+      upgradedMatCache.clear();
     },
   };
   return asset;

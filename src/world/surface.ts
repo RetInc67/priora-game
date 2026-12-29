@@ -4,14 +4,25 @@ import {surfaceHeight, surfaceNormal, type Vec3Plain} from './terrain';
 
 export type DriveSurfaceType = 'asphalt' | 'sidewalk' | 'terrain';
 
+export function createSurfaceSample(): SurfaceSample {
+  return {height: 0, normal: {x: 0, y: 1, z: 0}, surfaceType: 'asphalt', gripScale: 1};
+}
+
 export interface SurfaceSample {
+  missing?: boolean;
   height: number;
   normal: Vec3Plain;
   surfaceType: DriveSurfaceType;
   gripScale: number;
 }
 
-export type SurfaceSampler = (x: number, z: number, referenceY?: number) => SurfaceSample;
+export type SurfaceSampler = (
+  x: number,
+  z: number,
+  referenceY?: number,
+  out?: SurfaceSample,
+  maxStepM?: number,
+) => SurfaceSample;
 
 const SIDEWALK_HEIGHT_M = 0.15;
 const ROAD_SURFACE_OFFSET_M = 0.02;
@@ -156,8 +167,7 @@ export function createWorldSurfaceIndex(world?: WorldModel | null): WorldSurface
     }
 
     if (bestSidewalkRamp > 0) {
-      const offset =
-        ROAD_SURFACE_OFFSET_M + (SIDEWALK_HEIGHT_M - ROAD_SURFACE_OFFSET_M) * bestSidewalkRamp;
+      const offset = ROAD_SURFACE_OFFSET_M + (SIDEWALK_HEIGHT_M - ROAD_SURFACE_OFFSET_M) * bestSidewalkRamp;
       return {
         height: baseH + offset,
         normal: baseN,
@@ -250,7 +260,16 @@ export function resolveBuildingCollisions(
   }
   if (world.wallMesh) {
     return resolveWallMesh(
-      world.wallMesh, posX, posZ, fwdX, fwdZ, leftX, leftZ, halfWidth, halfLength, carY ?? 0,
+      world.wallMesh,
+      posX,
+      posZ,
+      fwdX,
+      fwdZ,
+      leftX,
+      leftZ,
+      halfWidth,
+      halfLength,
+      carY ?? 0,
     );
   }
   const mapY = -posZ;

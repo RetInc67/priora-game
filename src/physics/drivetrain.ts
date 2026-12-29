@@ -76,7 +76,7 @@ const INTAKE_FALL_SEC = 0.14;
 /** Просадка оборотов, при которой регулятор холостого хода отдаёт весь запас. */
 const IDLE_FULL_AUTHORITY_DROOP_RPM = 220;
 /** Доли stallRpm: ниже DEAD двигатель глохнет мгновенно, выше FULL горит полноценно. */
-const STALL_DEAD_FRACTION = 0.60;
+const STALL_DEAD_FRACTION = 0.6;
 const COMBUSTION_FULL_FRACTION = 0.92;
 /** Трение скольжения диска относительно трения покоя. */
 const CLUTCH_KINETIC_RATIO = 0.88;
@@ -182,15 +182,10 @@ export function attemptGearShift(
   }
 
   const engineTurning =
-    state.ignition === 'running' ||
-    state.ignition === 'crank' ||
-    state.omegaEngineRadPerSec > 8;
+    state.ignition === 'running' || state.ignition === 'crank' || state.omegaEngineRadPerSec > 8;
   const carMoving = Math.abs(forwardSpeedKmh) > 2.0;
 
-  if (
-    (engineTurning || carMoving) &&
-    clutchPedal <= PRIORA_PHYSICS.transmission.minClutchToShift
-  ) {
+  if ((engineTurning || carMoving) && clutchPedal <= PRIORA_PHYSICS.transmission.minClutchToShift) {
     const msg = 'Выжмите сцепление!';
     state.grindTimerSec = PRIORA_PHYSICS.transmission.shiftGrindDurationSec;
     state.lastGearError = msg;
@@ -198,10 +193,7 @@ export function attemptGearShift(
     return {shifted: false, gear: state.gear, error: msg};
   }
 
-  if (
-    targetGear === 'R' &&
-    forwardSpeedKmh > PRIORA_PHYSICS.transmission.maxReverseEngageSpeedKmh
-  ) {
+  if (targetGear === 'R' && forwardSpeedKmh > PRIORA_PHYSICS.transmission.maxReverseEngageSpeedKmh) {
     const msg = 'Остановитесь для включения R';
     state.grindTimerSec = PRIORA_PHYSICS.transmission.shiftGrindDurationSec;
     state.lastGearError = msg;
@@ -210,16 +202,12 @@ export function attemptGearShift(
   }
 
   // Направление качения против передачи и перекрут коленвала при понижении
-  const ratio =
-    PRIORA_PHYSICS.transmission.gears[targetGear] * PRIORA_PHYSICS.transmission.finalDriveRatio;
-  const syncRpm =
-    ((forwardSpeedKmh / 3.6 / PRIORA_PHYSICS.tires.wheelRadiusM) * ratio * 60) / (2 * Math.PI);
+  const ratio = PRIORA_PHYSICS.transmission.gears[targetGear] * PRIORA_PHYSICS.transmission.finalDriveRatio;
+  const syncRpm = ((forwardSpeedKmh / 3.6 / PRIORA_PHYSICS.tires.wheelRadiusM) * ratio * 60) / (2 * Math.PI);
   const againstRolling =
-    targetGear !== 'R' &&
-    forwardSpeedKmh < -PRIORA_PHYSICS.transmission.maxReverseEngageSpeedKmh;
+    targetGear !== 'R' && forwardSpeedKmh < -PRIORA_PHYSICS.transmission.maxReverseEngageSpeedKmh;
   const overRev =
-    targetGear !== 'R' &&
-    syncRpm > PRIORA_PHYSICS.engine.fuelCutRpm + DOWNSHIFT_OVERREV_MARGIN_RPM;
+    targetGear !== 'R' && syncRpm > PRIORA_PHYSICS.engine.fuelCutRpm + DOWNSHIFT_OVERREV_MARGIN_RPM;
 
   if (againstRolling || overRev) {
     const msg = overRev ? 'Слишком высокая скорость для этой передачи' : 'Остановитесь';
@@ -283,7 +271,8 @@ function computeEngineStepTorque(
   keyCranking: boolean,
   dt: number,
   clutchPedal: number,
-): {netEngineTorqueNm: number; crankSpinning: boolean} {
+  prep: DrivetrainPreparedStep,
+): void {
   const cfg = PRIORA_PHYSICS;
   const eng = cfg.engine;
 
@@ -396,25 +385,19 @@ function computeEngineStepTorque(
       }
 
       // На очень низких оборотах сгорание срывается, остаётся только сопротивление
-      const combustion = starting
-        ? 1
-        : smoothstep(deadRpm, eng.stallRpm * COMBUSTION_FULL_FRACTION, rpm);
+      const combustion = starting ? 1 : smoothstep(deadRpm, eng.stallRpm * COMBUSTION_FULL_FRACTION, rpm);
       netEngineTorqueNm = combustion * running - (1 - combustion) * eng.internalFrictionNm;
     }
   }
 
-  if (
-    state.ignition === 'off' ||
-    state.ignition === 'acc' ||
-    state.ignition === 'stalled'
-  ) {
+  if (state.ignition === 'off' || state.ignition === 'acc' || state.ignition === 'stalled') {
     state.intakeLoad = 0;
     // Трение и компрессия; при нулевых оборотах их удерживающее действие считает solver
-    netEngineTorqueNm =
-      state.omegaEngineRadPerSec > 0.1 ? -(eng.internalFrictionNm * 1.15 + rpm * 0.008) : 0;
+    netEngineTorqueNm = state.omegaEngineRadPerSec > 0.1 ? -(eng.internalFrictionNm * 1.15 + rpm * 0.008) : 0;
   }
 
-  return {netEngineTorqueNm, crankSpinning};
+  prep.netEngineTorqueNm = netEngineTorqueNm;
+  prep.crankSpinning = crankSpinning;
 }
 
 function finalizeTelemetry(
@@ -436,17 +419,14 @@ function finalizeTelemetry(
   }
 
   const rpm = (state.omegaEngineRadPerSec * 60) / (2 * Math.PI);
-  const avgClutchTorqueNm =
-    prep.clutchSubstepCount > 0 ? prep.clutchTorqueSum / prep.clutchSubstepCount : 0;
+  const avgClutchTorqueNm = prep.clutchSubstepCount > 0 ? prep.clutchTorqueSum / prep.clutchSubstepCount : 0;
   const frontAxleTorqueNm =
     prep.totalRatio !== 0 ? avgClutchTorqueNm * prep.totalRatio * trans.efficiency : 0;
   const gearboxInputOmega = prep.totalRatio !== 0 ? wheelAvgOmega * prep.totalRatio : 0;
   const gearboxInputRpm = (gearboxInputOmega * 60) / (2 * Math.PI);
 
-  const clutchSlipRpm =
-    prep.totalRatio !== 0 && prep.engagement > 0.01 ? rpm - gearboxInputRpm : 0;
-  const isGearHigh =
-    state.gear === '2' || state.gear === '3' || state.gear === '4' || state.gear === '5';
+  const clutchSlipRpm = prep.totalRatio !== 0 && prep.engagement > 0.01 ? rpm - gearboxInputRpm : 0;
+  const isGearHigh = state.gear === '2' || state.gear === '3' || state.gear === '4' || state.gear === '5';
   const lugging =
     state.ignition === 'running' &&
     isGearHigh &&
@@ -478,7 +458,7 @@ function finalizeTelemetry(
     vibrationEvent = 'crank';
   }
   if (prep.engagement > 0.02 && prep.engagement < 0.98 && prep.clutchSlipping) {
-    const biteVib = 0.10 + 0.12 * prep.engagement;
+    const biteVib = 0.1 + 0.12 * prep.engagement;
     if (biteVib > vibrationIntensity) {
       vibrationIntensity = biteVib;
       vibrationFreqHz = 28;
@@ -555,62 +535,41 @@ function advanceTimersAndGear(
   }
 }
 
-/**
- * Prepares a 120 Hz drivetrain step and returns a 720 Hz front-axle substep solver
- * + finalizer to couple engine flywheel, clutch friction disc, and front wheels synchronously.
- */
-export function prepareCoupledDrivetrainStep(
-  state: DrivetrainState,
-  input: DrivetrainInput,
-  dt: number,
-  forwardSpeedMps: number,
-): {
-  solveSubstep: (
-    subDt: number,
-    omegaFL: number,
-    omegaFR: number,
-    tireTorqueFL: number,
-    tireTorqueFR: number,
-    brakeCapFL?: number,
-    brakeCapFR?: number,
-  ) => number;
-  finalize: (wheelAvgOmega: number) => DrivetrainStepResult;
-} {
+// A drivetrain owns its scratch buffers and 720 Hz callbacks. Do not retain
+// chassis or world objects in module-level strong references across resets.
+function createCoupling(state: DrivetrainState) {
   const cfg = PRIORA_PHYSICS;
-  const throttle = clamp(input.throttle, 0, 1);
-  const clutchPedal = clamp(input.clutchPedal, 0, 1);
-  advanceTimersAndGear(state, input, dt, forwardSpeedMps * 3.6, clutchPedal);
-
-  const {netEngineTorqueNm, crankSpinning} = computeEngineStepTorque(
-    state,
-    throttle,
-    input.keyCranking,
-    dt,
-    clutchPedal,
-  );
-  const engagement = computeClutchEngagement(clutchPedal);
-  const gearRatio = cfg.transmission.gears[state.gear];
-  const totalRatio = gearRatio * cfg.transmission.finalDriveRatio;
-  const cap = engagement * cfg.clutch.maxStaticTorqueNm;
-  const Ie = cfg.engine.inertiaKgM2;
+  const invIe = 1 / cfg.engine.inertiaKgM2;
   const Iw = cfg.tires.wheelInertiaKgM2;
   const eff = cfg.transmission.efficiency;
-
+  const inputBuffer: CarInputState = {steer: 0, throttle: 0, brake: 0, handbrake: false};
+  const environment: StepEnvironmentOptions = {};
   const prep: DrivetrainPreparedStep = {
-    netEngineTorqueNm,
-    engagement,
-    totalRatio,
-    cap,
-    crankSpinning,
+    netEngineTorqueNm: 0,
+    engagement: 0,
+    totalRatio: 0,
+    cap: 0,
+    crankSpinning: false,
     clutchSlipping: false,
     clutchTorqueSum: 0,
     clutchSubstepCount: 0,
     minAxleTorqueNm: 0,
   };
-
-  const invIe = 1 / Ie;
-  const invIwGb = totalRatio !== 0 ? (totalRatio * totalRatio * eff) / (2 * Iw) : 0;
-
+  let throttle = 0,
+    clutchPedal = 0,
+    invIwGb = 0;
+  function prepare(input: DrivetrainInput, dt: number, forwardSpeedMps: number) {
+    throttle = clamp(input.throttle, 0, 1);
+    clutchPedal = clamp(input.clutchPedal, 0, 1);
+    advanceTimersAndGear(state, input, dt, forwardSpeedMps * 3.6, clutchPedal);
+    computeEngineStepTorque(state, throttle, input.keyCranking, dt, clutchPedal, prep);
+    prep.engagement = computeClutchEngagement(clutchPedal);
+    prep.totalRatio = cfg.transmission.gears[state.gear] * cfg.transmission.finalDriveRatio;
+    prep.cap = prep.engagement * cfg.clutch.maxStaticTorqueNm;
+    prep.clutchSlipping = false;
+    prep.clutchTorqueSum = prep.clutchSubstepCount = prep.minAxleTorqueNm = 0;
+    invIwGb = (prep.totalRatio * prep.totalRatio * eff) / (2 * Iw);
+  }
   const solveSubstep = (
     subDt: number,
     omegaFL: number,
@@ -620,10 +579,10 @@ export function prepareCoupledDrivetrainStep(
     brakeCapFL = 0,
     brakeCapFR = 0,
   ): number => {
+    const {netEngineTorqueNm, totalRatio, cap} = prep;
     let clutchT = 0;
     let engineTorque = netEngineTorqueNm;
-    const engineOff =
-      state.ignition === 'off' || state.ignition === 'acc' || state.ignition === 'stalled';
+    const engineOff = state.ignition === 'off' || state.ignition === 'acc' || state.ignition === 'stalled';
     let heldByCompression = false;
     if (totalRatio !== 0 && cap > 0.05) {
       const wheelAvg = 0.5 * (omegaFL + omegaFR);
@@ -645,11 +604,9 @@ export function prepareCoupledDrivetrainStep(
       const wheelHeldByBrake = omegaWFree === 0 && totalBrakeCap > 20;
       const invIwEff = wheelHeldByBrake ? 0 : invIwGb;
 
-      const rawSyncClutchT =
-        (omegaEFree - omegaWFree * totalRatio) / ((invIe + invIwEff) * subDt);
+      const rawSyncClutchT = (omegaEFree - omegaWFree * totalRatio) / ((invIe + invIwEff) * subDt);
       const slip = state.omegaEngineRadPerSec - wheelAvg * totalRatio;
-      const limit =
-        Math.abs(slip) > CLUTCH_SLIP_THRESHOLD_RAD_S ? cap * CLUTCH_KINETIC_RATIO : cap;
+      const limit = Math.abs(slip) > CLUTCH_SLIP_THRESHOLD_RAD_S ? cap * CLUTCH_KINETIC_RATIO : cap;
       if (Math.abs(rawSyncClutchT) > limit) {
         prep.clutchSlipping = true;
         clutchT = Math.sign(rawSyncClutchT) * limit;
@@ -659,10 +616,7 @@ export function prepareCoupledDrivetrainStep(
 
       // If the brake cannot hold the full clutch torque, fall back to dynamic wheel acceleration
       if (wheelHeldByBrake && Math.abs(clutchT * totalRatio * eff) > totalBrakeCap) {
-        const excessAxleT = clutchT * totalRatio * eff - Math.sign(clutchT * totalRatio) * totalBrakeCap;
-        const dynRaw =
-          (omegaEFree - (totalBrakeCap > 0 ? Math.sign(excessAxleT) * 0 : 0)) /
-          ((invIe + invIwGb) * subDt);
+        const dynRaw = omegaEFree / ((invIe + invIwGb) * subDt);
         clutchT = clamp(dynRaw, -limit, limit);
       }
 
@@ -681,9 +635,7 @@ export function prepareCoupledDrivetrainStep(
           prep.clutchSlipping = true;
         } else {
           engineTorque = -holdCap;
-          const driveT =
-            (-holdCap * invIe * subDt - omegaWFree * totalRatio) /
-            ((invIe + invIwGb) * subDt);
+          const driveT = (-holdCap * invIe * subDt - omegaWFree * totalRatio) / ((invIe + invIwGb) * subDt);
           clutchT = clamp(driveT, -cap, cap);
         }
       }
@@ -698,11 +650,30 @@ export function prepareCoupledDrivetrainStep(
     return axleTorque;
   };
 
+  environment.frontAxleSubstepSolver = solveSubstep;
   return {
+    inputBuffer,
+    environment,
+    prepare,
     solveSubstep,
-    finalize: (wheelAvgOmega: number) =>
-      finalizeTelemetry(state, prep, throttle, clutchPedal, wheelAvgOmega),
+    finalize: (wheelAvgOmega: number) => finalizeTelemetry(state, prep, throttle, clutchPedal, wheelAvgOmega),
   };
+}
+
+const couplings = new WeakMap<DrivetrainState, ReturnType<typeof createCoupling>>();
+export function prepareCoupledDrivetrainStep(
+  state: DrivetrainState,
+  input: DrivetrainInput,
+  dt: number,
+  forwardSpeedMps: number,
+) {
+  let coupled = couplings.get(state);
+  if (!coupled) {
+    coupled = createCoupling(state);
+    couplings.set(state, coupled);
+  }
+  coupled.prepare(input, dt, forwardSpeedMps);
+  return coupled;
 }
 
 /**
@@ -745,24 +716,17 @@ export function stepCoupledPowertrain(
   dt: number,
   env: Omit<StepEnvironmentOptions, 'frontAxleSubstepSolver' | 'frontAxleTorqueOverrideNm'> = {},
 ): DrivetrainStepResult {
-  const coupled = prepareCoupledDrivetrainStep(
-    drivetrain,
-    driveIn,
-    dt,
-    chassis.telemetry.forwardSpeedMps,
-  );
-  stepCarChassis(
-    chassis,
-    {...carIn, throttle: driveIn.throttle},
-    dt,
-    {
-      ...env,
-      frontAxleSubstepSolver: coupled.solveSubstep,
-    },
-  );
+  const coupled = prepareCoupledDrivetrainStep(drivetrain, driveIn, dt, chassis.telemetry.forwardSpeedMps);
+  const {inputBuffer, environment} = coupled;
+  inputBuffer.throttle = driveIn.throttle;
+  inputBuffer.brake = carIn.brake;
+  inputBuffer.steer = carIn.steer;
+  inputBuffer.handbrake = carIn.handbrake;
+  inputBuffer.tempReverse = carIn.tempReverse;
+  environment.world = env.world;
+  environment.sampler = env.sampler;
+  stepCarChassis(chassis, inputBuffer, dt, environment);
   return coupled.finalize(
     0.5 * (chassis.wheels[0].angularVelRadPerSec + chassis.wheels[1].angularVelRadPerSec),
   );
 }
-
-
