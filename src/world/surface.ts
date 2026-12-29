@@ -1,3 +1,4 @@
+import {resolveWallMesh} from './wallMesh';
 import type {WorldBuilding, WorldEdge, WorldModel} from './model';
 import {surfaceHeight, surfaceNormal, type Vec3Plain} from './terrain';
 
@@ -246,6 +247,11 @@ export function resolveBuildingCollisions(
 ): BuildingCollisionResult {
   if (!world) {
     return {hit: false, pushX: 0, pushZ: 0, normalX: 0, normalZ: 0};
+  }
+  if (world.wallMesh) {
+    return resolveWallMesh(
+      world.wallMesh, posX, posZ, fwdX, fwdZ, leftX, leftZ, halfWidth, halfLength, carY ?? 0,
+    );
   }
   const mapY = -posZ;
   const near: WorldBuilding[] = world.grid.near(posX, mapY, halfLength + 4);

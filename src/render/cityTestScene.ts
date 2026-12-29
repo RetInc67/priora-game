@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import {createWallMesh} from '../world/wallMesh';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {
   groundHeight,
@@ -1736,8 +1737,7 @@ export async function loadGlbCityVisual(
   const collider = colliderGltf.scene;
   collider.updateMatrixWorld(true);
   const triangles: SurfaceTriangle[] = [];
-  const wallItems: WorldBuilding[] = [];
-  let triId = 0;
+  const wallMeshes: THREE.Mesh[] = [];
 
   collider.traverse((obj) => {
     if (!(obj instanceof THREE.Mesh)) return;
@@ -1766,38 +1766,35 @@ export async function loadGlbCityVisual(
         if (tri && tri.normalY > 0.35) triangles.push(tri);
       }
     } else {
-      geometry.computeBoundingBox();
-      if (!geometry.boundingBox) return;
-      const box = geometry.boundingBox.clone().applyMatrix4(obj.matrixWorld);
-      const pts: Array<[number, number]> = [
-        [box.min.x, -box.min.z], [box.max.x, -box.min.z],
-        [box.max.x, -box.max.z], [box.min.x, -box.max.z],
-      ];
-      wallItems.push({
-        id: triId++, pts, h: Math.max(1, box.max.y - box.min.y),
-        aabb: {
-          minX: box.min.x, minY: -box.max.z,
-          maxX: box.max.x, maxY: -box.min.z,
-        },
-        minY: box.min.y, maxY: box.max.y,
-      });
+      wallMeshes.push(obj);
     }
   });
+
+  let wallSize = 0;
+  for (const m of wallMeshes) wallSize += (m.geometry.index ?? m.geometry.getAttribute('position')).count * 3;
+  const wallVerts = new Float32Array(wallSize);
+  const v = new THREE.Vector3();
+  let offset = 0;
+  for (const m of wallMeshes) {
+    const position = m.geometry.getAttribute('position');
+    const index = m.geometry.index;
+    const count = index ? index.count : position.count;
+    for (let i = 0; i < count; i++) {
+      v.fromBufferAttribute(position, index ? index.getX(i) : i).applyMatrix4(m.matrixWorld);
+      wallVerts[offset++] = v.x;
+      wallVerts[offset++] = v.y;
+      wallVerts[offset++] = v.z;
+    }
+    m.geometry.dispose();
+  }
 
   if (triangles.length === 0) throw new Error('В spb_collider.glb не найдена геометрия ground_*');
   const surfaceIndex = createMeshSurfaceIndex(triangles, {
     cellSizeM: 12, streetName: 'Санкт-Петербург',
   });
   const obstacleWorld: WorldModel = {
-    bounds: {
-      minX: Math.min(...wallItems.map((w) => w.aabb.minX), -1000),
-      minY: Math.min(...wallItems.map((w) => w.aabb.minY), -1000),
-      maxX: Math.max(...wallItems.map((w) => w.aabb.maxX), 1000),
-      maxY: Math.max(...wallItems.map((w) => w.aabb.maxY), 1000),
-    },
-    nodes: [], edges: [], buildings: wallItems, grid: new SpatialGrid(wallItems),
-    onRoad: () => true, trees: [], lamps: [], water: [], green: [],
-    signals: [], crossings: [], fountains: [], parcels: [],
+    ...emptyWorldModel([], {minX: -1200, minY: -1200, maxX: 1200, maxY: 1200}),
+    wallMesh: createWallMesh(wallVerts),
   };
 
   // spawn хранится в extras сцены GLB и GLTFLoader переносит его в userData.
@@ -1811,7 +1808,7 @@ export async function loadGlbCityVisual(
   const spawnSurface = surfaceIndex.sample(spawnX, spawnZ, spawnY);
   const spawnPose: SpawnPose = {
     mapX: spawnX, mapY: -spawnZ,
-    x: spawnX, y: Math.max(spawnY, spawnSurface.height) + 0.12, z: spawnZ,
+    x: spawnX, y: spawnSurface.height + 0.12, z: spawnZ,
     heading: 0, streetName: 'Санкт-Петербург',
     normal: spawnSurface.normal,
   };

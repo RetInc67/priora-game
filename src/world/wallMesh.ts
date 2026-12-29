@@ -1,0 +1,116 @@
+/**
+ * Точные столкновения со стенами: треугольники walls_* режутся горизонтальной
+ * плоскостью на высоте кузова, полученные отрезки выталкивают прямоугольник машины.
+ */
+const CELL = 4;
+const SLICE_HEIGHTS = [0.45, 0.9]; // метры над дорогой под машиной
+
+export interface WallMesh {
+  tris: Float32Array; // 9 чисел на треугольник, мировые координаты
+  cells: Map<string, number[]>;
+}
+
+/** Оставляет только крутые грани (стены) и раскладывает их по сетке. Массив переписывается на месте. */
+export function createWallMesh(source: Float32Array): WallMesh {
+  const cells = new Map<string, number[]>();
+  let n = 0;
+  for (let i = 0; i + 8 < source.length; i += 9) {
+    const [ax, ay, az, bx, by, bz, cx, cy, cz] = source.subarray(i, i + 9);
+    const nx = (by - ay) * (cz - az) - (bz - az) * (cy - ay);
+    const ny = (bz - az) * (cx - ax) - (bx - ax) * (cz - az);
+    const nz = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    const len = Math.hypot(nx, ny, nz);
+    if (len < 1e-6 || Math.abs(ny) > 0.6 * len) continue;
+    source.copyWithin(n, i, i + 9);
+    const x1 = Math.floor(Math.max(ax, bx, cx) / CELL);
+    const z1 = Math.floor(Math.max(az, bz, cz) / CELL);
+    for (let gx = Math.floor(Math.min(ax, bx, cx) / CELL); gx <= x1; gx++) {
+      for (let gz = Math.floor(Math.min(az, bz, cz) / CELL); gz <= z1; gz++) {
+        const key = `${gx},${gz}`;
+        const list = cells.get(key);
+        if (list) list.push(n);
+        else cells.set(key, [n]);
+      }
+    }
+    n += 9;
+  }
+  return {tris: source.slice(0, n), cells};
+}
+
+export function resolveWallMesh(
+  mesh: WallMesh,
+  posX: number, posZ: number,
+  fwdX: number, fwdZ: number,
+  leftX: number, leftZ: number,
+  halfWidth: number, halfLength: number,
+  baseY: number,
+) {
+  const fl = Math.hypot(fwdX, fwdZ) || 1;
+  const ll = Math.hypot(leftX, leftZ) || 1;
+  const fx = fwdX / fl, fz = fwdZ / fl, lx = leftX / ll, lz = leftZ / ll;
+  const reach = Math.hypot(halfWidth, halfLength) + 0.5;
+  const t = mesh.tris;
+  const seen = new Set<number>();
+  let cx = posX, cz = posZ, hit = false;
+  const seg = [0, 0, 0, 0];
+
+  for (let gx = Math.floor((posX - reach) / CELL); gx <= Math.floor((posX + reach) / CELL); gx++) {
+    for (let gz = Math.floor((posZ - reach) / CELL); gz <= Math.floor((posZ + reach) / CELL); gz++) {
+      for (const o of mesh.cells.get(`${gx},${gz}`) ?? []) {
+        if (seen.has(o)) continue;
+        seen.add(o);
+        for (const h of SLICE_HEIGHTS) {
+          const y = baseY + h;
+          let found = 0;
+          for (let e = 0; e < 3 && found < 2; e++) {
+            const p = o + e * 3, q = o + ((e + 1) % 3) * 3;
+            if (t[p + 1] > y === t[q + 1] > y) continue;
+            const k = (y - t[p + 1]) / (t[q + 1] - t[p + 1]);
+            seg[found * 2] = t[p] + (t[q] - t[p]) * k;
+            seg[found * 2 + 1] = t[p + 2] + (t[q + 2] - t[p + 2]) * k;
+            found++;
+          }
+          if (found < 2) continue;
+
+          // отрезок в осях машины: u вбок, v вперёд
+          const au = (seg[0] - cx) * lx + (seg[1] - cz) * lz;
+          const av = (seg[0] - cx) * fx + (seg[1] - cz) * fz;
+          const bu = (seg[2] - cx) * lx + (seg[3] - cz) * lz;
+          const bv = (seg[2] - cx) * fx + (seg[3] - cz) * fz;
+          const du = bu - au, dv = bv - av;
+          const len = Math.hypot(du, dv);
+          if (len < 1e-4) continue;
+          const nu = -dv / len, nv = du / len;
+          const d = au * nu + av * nv;
+          const overN = halfWidth * Math.abs(nu) + halfLength * Math.abs(nv) - Math.abs(d);
+          const plusU = Math.max(au, bu) + halfWidth, minusU = halfWidth - Math.min(au, bu);
+          const plusV = Math.max(av, bv) + halfLength, minusV = halfLength - Math.min(av, bv);
+          const overU = Math.min(plusU, minusU), overV = Math.min(plusV, minusV);
+          if (overN <= 0 || overU <= 0 || overV <= 0) continue;
+
+          let pu: number, pv: number;
+          // мелкое касание всегда выталкиваем по нормали стены, чтобы не цепляться за стыки треугольников
+          if (overN <= 0.3 || (overN <= overU && overN <= overV)) {
+            const s = d > 0 ? -overN : overN;
+            pu = nu * s; pv = nv * s;
+          } else if (overU <= overV) {
+            pu = plusU < minusU ? plusU : -minusU; pv = 0;
+          } else {
+            pu = 0; pv = plusV < minusV ? plusV : -minusV;
+          }
+          cx += lx * pu + fx * pv;
+          cz += lz * pu + fz * pv;
+          hit = true;
+        }
+      }
+    }
+  }
+  let pushX = cx - posX, pushZ = cz - posZ;
+  const push = Math.hypot(pushX, pushZ);
+  if (push > 0.6) { pushX *= 0.6 / push; pushZ *= 0.6 / push; }
+  return {
+    hit, pushX, pushZ,
+    normalX: push > 1e-6 ? (cx - posX) / push : 0,
+    normalZ: push > 1e-6 ? (cz - posZ) / push : 0,
+  };
+}

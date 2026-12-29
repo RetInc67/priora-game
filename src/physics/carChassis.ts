@@ -1288,11 +1288,15 @@ export function stepCarChassis(
         const bounce = vn < -2.5 ? 1.15 : 1.0;
         state.linearVel.x -= col.normalX * vn * bounce;
         state.linearVel.z -= col.normalZ * vn * bounce;
-        // Mild wall friction
-        state.linearVel.x *= 0.96;
-        state.linearVel.z *= 0.96;
-        // Dampen yaw spin slightly on impact
-        state.angularVel.y *= 0.7;
+        // Трение пропорционально силе удара: скольжение вдоль стены не останавливает машину
+        const speed = Math.hypot(state.linearVel.x, state.linearVel.z);
+        const loss = Math.min(speed, -vn * 0.15);
+        if (speed > 1e-6) {
+          state.linearVel.x *= 1 - loss / speed;
+          state.linearVel.z *= 1 - loss / speed;
+        }
+        // Вращение гасим только при настоящем ударе
+        if (vn < -1) state.angularVel.y *= 0.7;
       }
     }
   }

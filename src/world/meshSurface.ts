@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type {DriveSurfaceType, SurfaceSample, WorldSurfaceIndex} from './surface';
-import {surfaceHeight, surfaceNormal} from './terrain';
+import {surfaceHeight} from './terrain';
 
 export interface SurfaceTriangle {
   ax: number; ay: number; az: number;
@@ -67,7 +67,7 @@ export function createMeshSurfaceIndex(
   const sample = (x: number, z: number, referenceY?: number): SurfaceSample => {
     const candidates = cells.get(key(x, z));
     let best: SurfaceTriangle | undefined;
-    let bestHeight = fallback ?? surfaceHeight(x, z, referenceY);
+    let bestHeight = 0;
     let bestScore = Infinity;
     if (candidates) for (const tri of candidates) {
       const weights = barycentricXZ(tri, x, z);
@@ -82,9 +82,11 @@ export function createMeshSurfaceIndex(
       surfaceType: best.surfaceType,
       gripScale: best.gripScale,
     };
+    // Нет дороги под точкой: не подставляем землю на высоте 0, она выше асфальта
+    // и подбрасывает машину как невидимое препятствие.
     return {
-      height: fallback ?? surfaceHeight(x, z, referenceY),
-      normal: surfaceNormal(x, z, fallback ?? referenceY),
+      height: fallback ?? (referenceY === undefined ? surfaceHeight(x, z) : referenceY - 0.6),
+      normal: {x: 0, y: 1, z: 0},
       surfaceType: 'terrain',
       gripScale: 0.78,
     };

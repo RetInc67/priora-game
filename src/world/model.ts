@@ -96,6 +96,7 @@ export interface WorldBuilding {
 }
 
 export interface WorldModel {
+  wallMesh?: import('./wallMesh').WallMesh;
   bounds: AABB;
   nodes: WorldNode[];
   edges: WorldEdge[];
