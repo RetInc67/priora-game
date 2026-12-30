@@ -1,0 +1,4 @@
+.godot/
+*.glb
+*.import
+node_3d.tscn
