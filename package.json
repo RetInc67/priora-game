@@ -10,7 +10,7 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/**/*.test.ts",
-    "assets": "node scripts/mobile-car.mjs",
+    "assets": "node scripts/mobile-city.mjs && node scripts/mobile-car.mjs",
     "prebuild": "npm run assets",
     "predev": "npm run assets"
   },
@@ -32,6 +32,7 @@
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "draco3dgltf": "^1.5.9",
     "meshoptimizer": "^1.0.1",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"

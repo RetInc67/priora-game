@@ -1,29 +1,59 @@
-import {useEffect, useRef, type PointerEvent} from 'react';
-import {ChevronLeft, ChevronRight, CircleParking, Minus, Plus} from 'lucide-react';
+import {memo, useEffect, useRef, type PointerEvent} from 'react';
+import {ArrowLeft, ArrowRight, CircleParking} from 'lucide-react';
 import type {GearId} from '../config/prioraPhysics';
-import type {TouchInputState} from '../input/inputManager';
+import {
+  computeHGateGearFromNorm,
+  pedalPosition,
+  shapeTouchSteer,
+  type TouchInputState,
+} from '../input/inputManager';
 
-const gears: GearId[] = ['R', 'N', '1', '2', '3', '4', '5'];
-type Axis = 'left' | 'right' | 'wheel' | 'throttle' | 'brake' | 'clutchSticky';
+type Pedal = 'throttle' | 'brake' | 'clutchSticky';
+type Axis = 'left' | 'right' | 'wheel' | 'lever' | Pedal;
 interface Props {
   input: TouchInputState;
   gear: GearId;
-  assist: boolean;
   wheel: boolean;
   parking: boolean;
   shift: (gear: GearId) => void;
   toggleParking: () => void;
 }
+const gates: GearId[] = ['1', '3', '5', 'N', '2', '4', 'R'];
+const names = {throttle: 'Газ', brake: 'Тормоз', clutchSticky: 'Сцепление'};
+interface Contact {
+  id: number;
+  rect: DOMRect;
+  downY: number;
+  drag: boolean;
+  gear?: GearId;
+}
+function showPedal(el: HTMLElement, value: number) {
+  el.style.setProperty('--travel', String(value));
+  el.dataset.pct = String(Math.round(value * 100));
+}
 
-export function DriveControls({input, gear, assist, wheel, parking, shift, toggleParking}: Props) {
-  const held = useRef(new Map<Axis, number>());
-  const start = useRef({x: 0, value: 0});
+export const DriveControls = memo(function DriveControls({
+  input,
+  gear,
+  wheel,
+  parking,
+  shift,
+  toggleParking,
+}: Props) {
+  const held = useRef(new Map<Axis, Contact>());
+  const lastTap = useRef(-Infinity);
+  const clutch = useRef<HTMLButtonElement>(null);
   useEffect(() => {
+    if (clutch.current) showPedal(clutch.current, input.clutchSticky);
     function clear() {
       held.current.clear();
-      document.querySelectorAll('.hud [data-held]').forEach((el) => el.removeAttribute('data-held'));
+      lastTap.current = -Infinity;
+      document.querySelectorAll<HTMLElement>('.hud [data-held]').forEach((el) => {
+        el.removeAttribute('data-held');
+        if (el.classList.contains('pedal')) showPedal(el, el === clutch.current ? input.clutchSticky : 0);
+      });
       input.steerActive = false;
-      input.steerValue = input.throttle = input.brake = input.clutchSticky = 0;
+      input.steerTarget = input.steerValue = input.throttle = input.brake = 0;
     }
     window.addEventListener('blur', clear);
     document.addEventListener('visibilitychange', clear);
@@ -33,108 +63,158 @@ export function DriveControls({input, gear, assist, wheel, parking, shift, toggl
       document.removeEventListener('visibilitychange', clear);
     };
   }, [input]);
+
   function steer() {
     const keys = held.current;
     input.steerActive = keys.has('left') || keys.has('right') || keys.has('wheel');
-    if (!keys.has('wheel') && input.steerActive)
-      input.steerValue = Number(keys.has('left')) - Number(keys.has('right'));
+    if (!keys.has('wheel')) {
+      input.steerTarget = Number(keys.has('left')) - Number(keys.has('right'));
+      input.steerResponse = input.steerTarget === 0 ? 8 : 5;
+    }
   }
   function bind(axis: Axis) {
-    function release(e: PointerEvent<HTMLButtonElement>) {
-      if (held.current.get(axis) !== e.pointerId) return;
+    function move(e: PointerEvent<HTMLElement>) {
+      const touch = held.current.get(axis);
+      if (!touch || touch.id !== e.pointerId) return;
+      const r = touch.rect;
+      const x = (e.clientX - r.left) / r.width;
+      switch (axis) {
+        case 'wheel':
+          input.steerTarget = shapeTouchSteer(1 - 2 * x);
+          input.steerResponse = 22;
+          break;
+        case 'lever': {
+          const y = (e.clientY - r.top) / r.height;
+          if (x < 0 || x > 1 || y < 0 || y > 1) return;
+          const g = computeHGateGearFromNorm(x, y);
+          if (touch.gear !== g) {
+            touch.gear = g;
+            shift(g);
+          }
+          break;
+        }
+        case 'left':
+        case 'right':
+          break;
+        default:
+          touch.drag ||= Math.abs(e.clientY - touch.downY) > 10;
+          input[axis] = pedalPosition(e.clientY, r.top, r.height);
+          showPedal(e.currentTarget, input[axis]);
+      }
+    }
+    function release(e: PointerEvent<HTMLElement>) {
+      const touch = held.current.get(axis);
+      if (!touch || touch.id !== e.pointerId) return;
       held.current.delete(axis);
-      e.currentTarget.removeAttribute('data-held');
-      if (axis === 'throttle' || axis === 'brake' || axis === 'clutchSticky') input[axis] = 0;
-      else steer();
+      const el = e.currentTarget;
+      el.removeAttribute('data-held');
+      if (axis === 'throttle' || axis === 'brake') {
+        input[axis] = 0;
+        showPedal(el, 0);
+      } else if (axis === 'clutchSticky') {
+        const tap = e.type === 'pointerup' && !touch.drag;
+        const double = tap && e.timeStamp - lastTap.current < 320;
+        if (double) input.clutchSticky = 0;
+        lastTap.current = tap && !double ? e.timeStamp : -Infinity;
+        showPedal(el, input.clutchSticky);
+      } else steer();
     }
     return {
-      onPointerDown(e: PointerEvent<HTMLButtonElement>) {
+      onPointerDown(e: PointerEvent<HTMLElement>) {
         if (e.button !== 0 || held.current.has(axis)) return;
         e.preventDefault();
-        e.currentTarget.setPointerCapture(e.pointerId);
-        e.currentTarget.dataset.held = 'true';
-        held.current.set(axis, e.pointerId);
-        if (axis === 'throttle' || axis === 'brake' || axis === 'clutchSticky') input[axis] = 1;
-        else {
-          if (axis === 'wheel') {
-            start.current.x = e.clientX;
-            start.current.value = input.steerValue;
-          }
-          steer();
-        }
+        const el = e.currentTarget;
+        el.setPointerCapture(e.pointerId);
+        held.current.set(axis, {
+          id: e.pointerId,
+          rect: el.getBoundingClientRect(),
+          downY: e.clientY,
+          drag: false,
+        });
+        el.dataset.held = 'true';
+        steer();
+        move(e);
       },
-      onPointerMove(e: PointerEvent<HTMLButtonElement>) {
-        if (held.current.get(axis) !== e.pointerId) return;
-        if (axis === 'wheel')
-          input.steerValue = Math.max(
-            -1,
-            Math.min(1, start.current.value + (start.current.x - e.clientX) / 75),
-          );
-        else if (axis === 'throttle' || axis === 'brake' || axis === 'clutchSticky') {
-          const box = e.currentTarget.getBoundingClientRect();
-          input[axis] = Math.min(1, Math.max(0, 1 - (e.clientY - box.bottom) / Math.max(60, box.height)));
-        }
-      },
+      onPointerMove: move,
       onPointerUp: release,
       onPointerCancel: release,
       onLostPointerCapture: release,
     };
   }
-  const i = gears.indexOf(gear);
+  function pedal(axis: Pedal) {
+    return (
+      <button
+        ref={axis === 'clutchSticky' ? clutch : undefined}
+        className={'pedal ' + axis}
+        aria-label={names[axis]}
+        {...bind(axis)}
+      >
+        <i className="fill" />
+        <span className="tread" aria-hidden="true" />
+        <small>{names[axis]}</small>
+      </button>
+    );
+  }
   return (
     <>
-      <div className="steering cluster">
-        {wheel ? (
-          <button className="glass rim" aria-label="Руль" {...bind('wheel')}>
-            <svg viewBox="0 0 96 96" fill="none" stroke="currentColor" strokeWidth="5">
-              <circle cx="48" cy="48" r="42" />
-              <circle cx="48" cy="48" r="11" />
-              <path d="M7 41L37 46M89 41L59 46M44 59L40 89M52 59L56 89M48 4V14" />
+      <div className={'steering' + (wheel ? '' : ' buttonsOnly')}>
+        {wheel && (
+          <button className="rim" aria-label="Руль" {...bind('wheel')}>
+            <svg viewBox="0 0 160 160" fill="none" stroke="currentColor">
+              <circle cx="80" cy="80" r="72" strokeWidth="12" strokeOpacity=".14" />
+              <circle cx="80" cy="80" r="78" strokeWidth="1.7" />
+              <path
+                strokeWidth="1.4"
+                fill="currentColor"
+                fillOpacity=".08"
+                fillRule="evenodd"
+                d="M14 80a66 66 0 1 1 132 0 66 66 0 1 1-132 0ZM25 50Q79-17 135 50Q140 58 128 58L104 60Q80 52 56 60L32 58Q20 57 25 50ZM14 75L47 79L54 94L37 109Q29 115 24 106Q14 91 14 75ZM146 75L113 79L106 94L123 109Q131 115 136 106Q146 91 146 75ZM47 133Q42 124 64 107Q80 110 96 107Q118 124 113 133Q80 155 47 133Z"
+              />
+              <path d="M76 4h8v8h-8z" fill="currentColor" />
+              <path d="M66 79h27l5-3v11l-5-3H76l-4 4h-5z" strokeWidth="2" />
             </svg>
           </button>
-        ) : (
-          <>
-            <button className="glass turn" aria-label="Влево" {...bind('left')}>
-              <ChevronLeft />
-            </button>
-            <button className="glass turn" aria-label="Вправо" {...bind('right')}>
-              <ChevronRight />
-            </button>
-          </>
         )}
-        {!assist && (
-          <button className="glass clutch" aria-label="Сцепление" {...bind('clutchSticky')}>
-            Сцепление
-          </button>
-        )}
+        <button className="round turn left" aria-label="Влево" {...bind('left')}>
+          <ArrowLeft />
+        </button>
+        <button className="round turn right" aria-label="Вправо" {...bind('right')}>
+          <ArrowRight />
+        </button>
       </div>
-      <div className="pedals cluster">
-        <div className="shifts">
-          <button aria-pressed={parking} aria-label="Ручник" className="glass park" onClick={toggleParking}>
-            <CircleParking />
-          </button>
-          <div className="glass sequence">
-            <button aria-label="Передача вниз" disabled={!i} onClick={() => shift(gears[i - 1])}>
-              <Minus />
-            </button>
+      {pedal('clutchSticky')}
+      <div className="gears">
+        <button aria-pressed={parking} aria-label="Ручник" className="round park" onClick={toggleParking}>
+          <CircleParking />
+        </button>
+        <div role="group" aria-label="Коробка передач" className="gate" {...bind('lever')}>
+          <svg
+            viewBox="0 0 120 96"
+            preserveAspectRatio="none"
+            fill="none"
+            stroke="currentColor"
+            aria-hidden="true"
+          >
+            <path d="M20 30V66M60 30V66M100 30V66M20 48H100" strokeWidth="2.5" strokeLinecap="round" />
+          </svg>
+          {gates.map((g) => (
             <button
-              aria-label="Передача вверх"
-              disabled={i === gears.length - 1}
-              onClick={() => shift(gears[i + 1])}
+              key={g}
+              aria-label={'Передача ' + g}
+              aria-pressed={gear === g}
+              onClick={(e) => {
+                if (e.detail === 0) shift(g);
+              }}
             >
-              <Plus />
+              <span>{g}</span>
             </button>
-          </div>
+          ))}
         </div>
-        <button className="glass pedal brake" aria-label="Тормоз" {...bind('brake')}>
-          <i />
-          Тормоз
-        </button>
-        <button className="glass pedal gas" aria-label="Газ" {...bind('throttle')}>
-          <i />
-          Газ
-        </button>
+      </div>
+      <div className="pedals">
+        {pedal('brake')}
+        {pedal('throttle')}
       </div>
     </>
   );
-}
+});

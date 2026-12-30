@@ -1,4 +1,3 @@
-import {assistClutch} from '../input/assist';
 import * as THREE from 'three';
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
 import {raycastWallMesh} from '../world/wallMesh';
@@ -74,8 +73,8 @@ export interface EngineCallbacks {
 }
 
 export interface GameEngineHandle {
-  setAssist: (enabled: boolean) => void;
   setPreset: (preset: QualityPresetId) => void;
+  setModel: (file: Blob | null, reverse?: boolean) => Promise<void>;
   setCameraPreset: (camPreset: CameraPresetId) => void;
   setChaseDistance: (distance: ChaseDistance) => void;
   setInteriorCamOffset: (offsetM: number) => void;
@@ -153,8 +152,6 @@ export async function mountGameEngine(
   let frameId = 0;
   let paused = false;
 
-  let assist = device.hasTouch;
-  let assistedClutch = 0;
   let steerSensitivity = 1.0;
   let interiorCamOffsetM = 0.0;
   let interiorHeightOffsetM = 0.0;
@@ -162,7 +159,6 @@ export async function mountGameEngine(
   let chaseHeightOffsetM = 0.0;
   let headlightsOn = false;
   let drawDistanceM = QUALITY_PRESETS[initialPreset].drawDistance;
-  let lastCullTick = 0;
 
   const isSoftwareGl = device.isSoftwareGl;
   let activePresetId: QualityPresetId = initialPreset;
@@ -170,12 +166,12 @@ export async function mountGameEngine(
   let dynamicRenderScale = QUALITY_PRESETS[activePresetId].renderScale;
 
   const renderer = new THREE.WebGLRenderer({
-    antialias: !isSoftwareGl && QUALITY_PRESETS[activePresetId].antialias,
+    antialias: !device.hasTouch && !isSoftwareGl && QUALITY_PRESETS[activePresetId].antialias,
     powerPreference: 'high-performance',
   });
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.86;
+  renderer.toneMappingExposure = 1.16;
   renderer.shadowMap.enabled = !isSoftwareGl && QUALITY_PRESETS[activePresetId].shadows;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -186,7 +182,7 @@ export async function mountGameEngine(
   renderer.domElement.style.height = '100%';
 
   const scene = new THREE.Scene();
-  const skyHorizonHex = 0xb2cae4;
+  const skyHorizonHex = 0xb6daf6;
   scene.background = new THREE.Color(skyHorizonHex);
   const linearFog = new THREE.Fog(skyHorizonHex, drawDistanceM * 0.42, drawDistanceM);
   scene.fog = linearFog;
@@ -198,7 +194,7 @@ export async function mountGameEngine(
   scene.environment = environment.texture;
   pmrem.dispose();
   // Natural daylight environment reflections (prevents washed-out interior/glass)
-  (scene as THREE.Scene & {environmentIntensity?: number}).environmentIntensity = 0.42;
+  (scene as THREE.Scene & {environmentIntensity?: number}).environmentIntensity = 0.78;
 
   const camera = new THREE.PerspectiveCamera(
     56,
@@ -216,7 +212,7 @@ export async function mountGameEngine(
       depthTest: false,
       fog: false,
       uniforms: {
-        topColor: {value: new THREE.Color(0x3b6fb0)},
+        topColor: {value: new THREE.Color(0x1762bf)},
         bottomColor: {value: new THREE.Color(skyHorizonHex)},
         sunDir: {value: new THREE.Vector3(0.55, 0.62, 0.45).normalize()},
       },
@@ -226,11 +222,12 @@ export async function mountGameEngine(
         void main() {
           vec3 d = normalize(vPos);
           float h = clamp(d.y, 0.0, 1.0);
-          vec3 col = mix(bottomColor, topColor, pow(h, 0.58));
+          vec3 col = mix(bottomColor, topColor, pow(h, 0.30));
           float s = max(dot(d, sunDir), 0.0);
           col += vec3(1.0, 0.94, 0.82) * smoothstep(0.9985, 0.9996, s);
           col += vec3(1.0, 0.90, 0.75) * 0.22 * pow(s, 36.0);
           gl_FragColor = vec4(col, 1.0);
+          #include <colorspace_fragment>
         }
       `,
     }),
@@ -239,13 +236,13 @@ export async function mountGameEngine(
   sky.frustumCulled = false;
   scene.add(sky);
 
-  const ambient = new THREE.AmbientLight(0x5c6d82, 0.15);
+  const ambient = new THREE.AmbientLight(0xd3e4ff, 0.44);
   scene.add(ambient);
 
-  const hemi = new THREE.HemisphereLight(0x9ec6f2, 0x454a3e, 0.72);
+  const hemi = new THREE.HemisphereLight(0xc0e2ff, 0x958271, 1.51);
   scene.add(hemi);
 
-  const sun = new THREE.DirectionalLight(0xfff1d6, 2.25);
+  const sun = new THREE.DirectionalLight(0xfff0d9, 3.08);
   sun.castShadow = !isSoftwareGl && QUALITY_PRESETS[activePresetId].shadows;
   sun.shadow.camera.near = 2;
   sun.shadow.camera.far = 210;
@@ -412,7 +409,9 @@ export async function mountGameEngine(
     keysPressed.clear();
     const t = getTouchState();
     t.steerActive = false;
-    t.steerValue = t.clutchSticky = 0;
+    t.steerValue = 0;
+    pendingGearRequest = null;
+    // The touch clutch is a latched slider. Pausing must not dump it in gear.
     t.throttle = 0;
     t.brake = 0;
   };
@@ -942,6 +941,7 @@ export async function mountGameEngine(
   const setCameraPresetInternal = (preset: CameraPresetId) => {
     const previous = activeCamPreset;
     activeCamPreset = preset;
+    prioraAsset?.setCabinLight(preset === 'interior');
     controls.enabled = preset !== 'chase' && preset !== 'interior';
     if (!prioraAsset) return;
     // A repeated call (e.g. from a UI effect) must not reset the view
@@ -1100,7 +1100,7 @@ export async function mountGameEngine(
   }
 
   const noopHandle = (): GameEngineHandle => ({
-    setAssist: () => {},
+    setModel: async () => {},
     setPreset: () => {},
     setCameraPreset: () => {},
     setChaseDistance: () => {},
@@ -1188,7 +1188,7 @@ export async function mountGameEngine(
       controls.update();
     }
 
-    cityVisual.updateDrawDistance(camera.position.x, camera.position.z, drawDistanceM);
+    cityVisual.updateDrawDistance(camera, drawDistanceM);
     if (!isSoftwareGl) {
       callbacks.onLoadProgress('Компиляция шейдеров...', 0.96);
       // Прогреваем варианты шейдеров (фары/салон), чтобы не было фриза при переключении
@@ -1262,7 +1262,10 @@ export async function mountGameEngine(
     }
 
     const touch = getTouchState();
-    stepTouchSteerSelfCenter(touch, chassis?.telemetry.speedKmh ?? 0, stepDt);
+    if (touch.steerActive) {
+      const rate = touch.steerResponse;
+      touch.steerValue += (touch.steerTarget - touch.steerValue) * (1 - Math.exp(-rate * stepDt));
+    } else stepTouchSteerSelfCenter(touch, chassis?.telemetry.speedKmh ?? 0, stepDt);
 
     if (pollPads) {
       pollPads = false;
@@ -1311,13 +1314,6 @@ export async function mountGameEngine(
     sources.pendingGearRequest = gearReq;
     const combined = combineInputSources(sources, frameInput);
     combined.steer = THREE.MathUtils.clamp(combined.steer * steerSensitivity, -1, 1);
-    if (assist && drivetrain && chassis) {
-      if (combined.throttle > 0.05 && drivetrain.ignition === 'off') {
-        triggerIgnition();
-        combined.keyCranking = true;
-      }
-      assistedClutch = assistClutch(combined, drivetrain, chassis.telemetry.speedKmh, assistedClutch, stepDt);
-    }
     return combined;
   };
 
@@ -1383,7 +1379,10 @@ export async function mountGameEngine(
           prevIgnitionForHaptics = drivetrain.ignition;
         }
 
-        haptics.contact(chassis.telemetry);
+        haptics.contact(
+          chassis.telemetry,
+          drivetrain.ignition === 'running' && Math.abs(drivetrain.telemetry.axleTorqueNm) > 15,
+        );
         accumulator -= FIXED_DT;
         steps++;
       }
@@ -1453,6 +1452,8 @@ export async function mountGameEngine(
           dt,
           drivetrain?.telemetry.vibrationIntensity ?? 0,
         );
+        if (activeCamPreset === 'interior')
+          prioraAsset.updateGauges(drivetrain.telemetry.rpm, chassis.telemetry.speedKmh);
         prioraAsset.setBrakeLights(chassis.telemetry.brake);
       }
     }
@@ -1498,13 +1499,8 @@ export async function mountGameEngine(
       }
     }
 
-    prioraAsset?.setCabinLight(activeCamPreset === 'interior');
     sky.position.copy(camera.position);
-    lastCullTick++;
-    if (cityVisual && lastCullTick >= 6) {
-      lastCullTick = 0;
-      cityVisual.updateDrawDistance(camera.position.x, camera.position.z, drawDistanceM);
-    }
+    cityVisual?.updateDrawDistance(camera, drawDistanceM);
     renderer.render(scene, camera);
 
     frameCounter++;
@@ -1584,9 +1580,16 @@ export async function mountGameEngine(
   frameId = requestAnimationFrame(tick);
 
   return {
-    setAssist: (enabled) => {
-      if (assist !== enabled) assistedClutch = 0;
-      assist = enabled;
+    async setModel(file, reverse = false) {
+      const imported = file
+        ? await (await import('../render/localCar')).loadLocalExterior(file, reverse)
+        : null;
+      if (disposed || !prioraAsset) {
+        if (imported) disposeTree(imported.root);
+        return;
+      }
+      prioraAsset.setExterior(imported);
+      renderer.shadowMap.needsUpdate = true;
     },
     setPreset: applyPreset,
     setCameraPreset: setCameraPresetInternal,
@@ -1619,9 +1622,11 @@ export async function mountGameEngine(
       }
     },
     setDrawDistance: (meters: number) => {
-      drawDistanceM = THREE.MathUtils.clamp(Number.isFinite(meters) ? meters : 320, 160, 1400);
+      const next = THREE.MathUtils.clamp(Number.isFinite(meters) ? meters : 320, 160, 1400);
+      if (drawDistanceM === next && linearFog.far === next) return;
+      drawDistanceM = next;
       applyRendererSize();
-      cityVisual?.updateDrawDistance(camera.position.x, camera.position.z, drawDistanceM);
+      cityVisual?.updateDrawDistance(camera, drawDistanceM);
     },
     setHeadlights: (on: boolean) => {
       headlightsOn = Boolean(on);
@@ -1696,11 +1701,10 @@ export async function mountGameEngine(
       const t = getTouchState();
       t.steerActive = false;
       t.steerValue = 0;
-      assistedClutch = 0;
       t.throttle = 0;
       t.brake = 0;
-      t.clutchSticky = 0;
-      t.handbrakeLatch = false;
+      t.clutchSticky = clutchCurrent = 0;
+      t.handbrakeLatch = smoothClutchActive = false;
       vibPhase = 0;
       vibOffsetY = 0;
       vibRoll = 0;

@@ -60,7 +60,7 @@ export interface GlbCityVisual extends CitySectorVisual {
   obstacleWorld: WorldModel;
   spawnPose: SpawnPose;
   setShadows: (enabled: boolean, includeRailings?: boolean) => void;
-  updateDrawDistance: (camX: number, camZ: number, drawDistanceM: number) => void;
+  updateDrawDistance: (camera: THREE.Camera, drawDistanceM: number) => void;
 }
 function emptyWorldModel(
   buildings: WorldBuilding[],
@@ -273,41 +273,79 @@ export async function loadGlbCityVisual(
       normal: spawnSurface.normal,
     };
 
-    let lastCullX = Number.NaN,
-      lastCullZ = Number.NaN,
-      lastCullDist = Number.NaN;
-
-    // Всё, что целиком за туманом, не рисуем
-    const cullList: Array<{mesh: THREE.Mesh; sphere: THREE.Sphere}> = [];
+    // Each pair uses a single world-space box and switches as a unit. Loose
+    // spheres around long streets previously submitted blocks behind the driver.
+    type Tile = {near: THREE.Mesh; far?: THREE.Mesh; box: THREE.Box3; close: boolean};
+    const byName = new Map<string, Tile>();
+    const farMeshes: THREE.Mesh[] = [];
+    const frustum = new THREE.Frustum(),
+      vp = new THREE.Matrix4();
+    let shadows = false;
     visual.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
-      obj.geometry.computeBoundingSphere();
       obj.matrixAutoUpdate = false;
       obj.matrixWorldAutoUpdate = false;
-      cullList.push({mesh: obj, sphere: obj.geometry.boundingSphere!.clone().applyMatrix4(obj.matrixWorld)});
+      obj.frustumCulled = true;
+      if (obj.userData.detailLevel === 2) {
+        farMeshes.push(obj);
+        return;
+      }
+      obj.geometry.computeBoundingBox();
+      const box = obj.geometry.boundingBox!.clone().applyMatrix4(obj.matrixWorld);
+      byName.set(obj.name, {near: obj, box, close: false});
     });
-
+    for (const mesh of farMeshes) {
+      const tile = byName.get(mesh.userData.source);
+      if (!tile) throw new Error('В карте нет основного узла ' + mesh.userData.source);
+      tile.far = mesh;
+    }
+    const cullList = Array.from(byName.values());
+    byName.clear();
+    const detailRange = options.lowMemory ? 16 : options.mobile || options.isSoftwareGl ? 28 : 68;
+    function nearDetail(tile: Tile, x: number, z: number) {
+      const {cells} = tile.near.userData;
+      if (!cells) return true;
+      const threshold = (detailRange + (tile.close ? 6 : 0)) ** 2;
+      for (let i = 0; i < cells.length; i++) {
+        const ix = Math.floor(cells[i] / 1024),
+          iz = cells[i] - ix * 1024 - 512;
+        const dx = Math.max(0, Math.abs(ix * 16 + 8 - x) - 8);
+        const dz = Math.max(0, Math.abs(iz * 16 + 8 - z) - 8);
+        if (dx * dx + dz * dz < threshold) return true;
+      }
+      return false;
+    }
     return {
       group,
       surfaceIndex,
       obstacleWorld,
       spawnPose,
       setShadows(enabled: boolean) {
-        const active = !(options.isSoftwareGl ?? false) && enabled;
+        shadows = !options.isSoftwareGl && enabled;
         visual.traverse((obj) => {
-          if (obj instanceof THREE.Mesh) obj.castShadow = active;
+          if (obj instanceof THREE.Mesh) obj.castShadow = shadows;
         });
       },
-      updateDrawDistance(camX: number, camZ: number, drawDistanceM: number) {
-        if (drawDistanceM === lastCullDist && (camX - lastCullX) ** 2 + (camZ - lastCullZ) ** 2 < 9) return;
-        lastCullX = camX;
-        lastCullZ = camZ;
-        lastCullDist = drawDistanceM;
-        for (const {mesh, sphere} of cullList) {
-          const reach = drawDistanceM + sphere.radius + 6;
-          const dx = sphere.center.x - camX,
-            dz = sphere.center.z - camZ;
-          mesh.visible = dx * dx + dz * dz < reach * reach;
+      updateDrawDistance(camera, drawDistanceM) {
+        camera.updateMatrixWorld();
+        frustum.setFromProjectionMatrix(
+          vp.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+        );
+        const {x, z} = camera.position;
+        const rangeSq = (drawDistanceM + 2) ** 2;
+        for (let i = 0; i < cullList.length; i++) {
+          const tile = cullList[i],
+            box = tile.box;
+          const dx = Math.max(box.min.x - x, 0, x - box.max.x);
+          const dz = Math.max(box.min.z - z, 0, z - box.max.z);
+          const d2 = dx * dx + dz * dz;
+          // Off-screen casters can still throw shadows onto the street.
+          const visible = d2 < rangeSq && ((shadows && d2 < 120 * 120) || frustum.intersectsBox(box));
+          if (tile.far) {
+            if (visible) tile.close = d2 < (detailRange + 6) ** 2 && nearDetail(tile, x, z);
+            tile.far.visible = visible && !tile.close;
+            tile.near.visible = visible && tile.close;
+          } else tile.near.visible = visible;
         }
       },
       dispose() {

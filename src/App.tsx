@@ -1,5 +1,17 @@
-import {useEffect, useRef, useState} from 'react';
-import {Camera, Lightbulb, MapPin, Pause, Play, Power, RotateCcw, Settings2, X} from 'lucide-react';
+import {modelStore, type ModelChoice} from './input/modelStore';
+import {useCallback, useEffect, useRef, useState} from 'react';
+import {
+  Camera,
+  Ellipsis,
+  CircleParking,
+  Gauge,
+  Pause,
+  Play,
+  Power,
+  RotateCcw,
+  Settings2,
+  X,
+} from 'lucide-react';
 import {
   mountGameEngine,
   type EngineTelemetry,
@@ -10,6 +22,7 @@ import {
 import {detectDeviceProfile, QUALITY_PRESETS, type QualityPresetId} from './config/qualityPresets';
 import {haptics} from './input/haptics';
 import {createTouchInputState} from './input/inputManager';
+import type {GearId} from './config/prioraPhysics';
 import {DriveControls} from './components/DriveControls';
 
 const views: Record<CameraPresetId, string> = {
@@ -21,12 +34,11 @@ const views: Record<CameraPresetId, string> = {
   rear: 'Корма',
 };
 const cycle: CameraPresetId[] = ['chase', 'interior', 'orbit34'];
-const storageKey = 'priora.settings.2';
+const storageKey = 'priora.settings.3';
 function defaults(preset: QualityPresetId) {
   return {
     preset,
-    assist: true,
-    wheel: false,
+    wheel: true,
     muted: false,
     haptics: true,
     sensitivity: 1,
@@ -51,7 +63,6 @@ function load(preset: QualityPresetId) {
 type Prefs = ReturnType<typeof defaults>;
 function configure(engine: GameEngineHandle, p: Prefs) {
   engine.setMuted(p.muted);
-  engine.setAssist(p.assist);
   engine.setHapticsEnabled(p.haptics);
   engine.setSteerSensitivity(p.sensitivity);
   engine.setChaseDistance(p.distance);
@@ -60,7 +71,7 @@ function configure(engine: GameEngineHandle, p: Prefs) {
   engine.setInteriorCamHeightOffset(p.height);
   engine.setDrawDistance(p.reach);
 }
-const limit = (v: number) => Math.round(Math.max(-1, Math.min(1, v)) * 60) / 60;
+const limit = (v: number) => Math.round(Math.max(-1, Math.min(1, v)) * 32) / 32;
 
 export default function App() {
   const [device] = useState(detectDeviceProfile);
@@ -78,6 +89,27 @@ export default function App() {
   const [lights, setLights] = useState(false);
   const [parking, setParking] = useState(false);
   const [paused, setPaused] = useState(false);
+  const [quick, setQuick] = useState(false);
+  const [model, setModel] = useState<ModelChoice | null>(null);
+  const [modelMessage, setModelMessage] = useState('');
+  const [importing, setImporting] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
+
+  async function changeModel(next: ModelChoice | null) {
+    if (importing || !engine.current) return;
+    setImporting(true);
+    setModelMessage('Подготовка модели…');
+    try {
+      await engine.current.setModel(next?.file ?? null, next?.reverse);
+      setModel(next);
+      setModelMessage('');
+      await modelStore(next).catch(() => setModelMessage('Изменение действует до перезагрузки страницы.'));
+    } catch (error) {
+      setModelMessage(error instanceof Error ? error.message : 'Не удалось загрузить модель.');
+    } finally {
+      setImporting(false);
+    }
+  }
 
   useEffect(() => {
     let stopped = false;
@@ -108,21 +140,39 @@ export default function App() {
           if (!el) return;
           const a = limit(lat),
             b = limit(long),
-            c = limit(steer);
+            c = Math.round(steer * 180);
           if (x !== a) el.style.setProperty('--lat', String((x = a)));
           if (y !== b) el.style.setProperty('--long', String((y = b)));
-          if (s !== c) el.style.setProperty('--steer', String((s = c)));
+          if (s !== c) {
+            s = c;
+            el.querySelector<SVGElement>('.rim svg')?.style.setProperty('transform', 'rotate(' + -c + 'deg)');
+          }
         },
       },
       touch,
     )
-      .then((handle) => {
+      .then(async (handle) => {
         if (stopped) {
           handle.dispose();
           return;
         }
         engine.current = handle;
         configure(handle, prefs);
+        const saved = await modelStore().catch(() => null);
+        if (stopped) return;
+        if (saved) {
+          setLoading({stage: 'Загрузка своего кузова…', pct: 0.99});
+          handle.setPaused(true);
+          try {
+            await handle.setModel(saved.file, saved.reverse);
+            if (!stopped) setModel(saved);
+          } catch {
+            if (!stopped) setModelMessage('Не удалось восстановить модель. Загружена штатная Приора.');
+            await modelStore(null).catch(() => {});
+          }
+          if (stopped) return;
+          handle.setPaused(document.hidden);
+        }
         setReady(true);
       })
       .catch((e) => fail(String(e)));
@@ -151,6 +201,11 @@ export default function App() {
     } catch {}
     if (engine.current) configure(engine.current, prefs);
   }, [prefs]);
+  const shift = useCallback((gear: GearId) => engine.current?.requestGear(gear), []);
+  const toggleParking = useCallback(() => {
+    input.handbrakeLatch = !input.handbrakeLatch;
+    setParking(input.handbrakeLatch);
+  }, [input]);
   function camera(v: CameraPresetId) {
     engine.current?.setCameraPreset(v);
     setView(v);
@@ -158,11 +213,7 @@ export default function App() {
   function change<K extends keyof Prefs>(key: K, value: Prefs[K]) {
     setPrefs((p) => ({...p, [key]: value}));
   }
-  function toggle(
-    key: 'buttons' | 'assist' | 'wheel' | 'muted' | 'haptics' | 'stats',
-    name: string,
-    reverse = false,
-  ) {
+  function toggle(key: 'buttons' | 'wheel' | 'muted' | 'haptics' | 'stats', name: string, reverse = false) {
     return (
       <label>
         {name}
@@ -235,18 +286,9 @@ export default function App() {
         </section>
       ) : (
         <div className="hud" ref={hud} hidden={paused}>
-          <div className="top start">
-            <button className="glass tool" aria-label="Пауза и настройки" onClick={() => setPaused(true)}>
-              <Pause fill="currentColor" size={18} />
-            </button>
-            <span className="location">
-              <MapPin size={15} />
-              Санкт-Петербург
-            </span>
-          </div>
-          <div className="top end">
+          <div className="top">
             <button
-              className="glass tool"
+              className="round ignition"
               aria-label={running ? 'Заглушить двигатель' : 'Запустить двигатель'}
               aria-pressed={running}
               onClick={() => engine.current?.triggerIgnitionAction()}
@@ -254,25 +296,68 @@ export default function App() {
               <Power />
             </button>
             <button
-              className="glass tool"
-              aria-label="Фары"
-              aria-pressed={lights}
-              onClick={() => {
-                engine.current?.setHeadlights(!lights);
-                setLights(!lights);
-              }}
-            >
-              <Lightbulb />
-            </button>
-            <button
-              className="glass tool view"
+              className="round"
               aria-label="Сменить камеру"
               onClick={() => camera(cycle[(cycle.indexOf(view) + 1) % cycle.length])}
             >
               <Camera />
-              {views[view]}
+            </button>
+            <button
+              className="round"
+              aria-label="Дополнительно"
+              aria-expanded={quick}
+              onClick={() => setQuick(!quick)}
+            >
+              <Ellipsis />
+            </button>
+            <button
+              className="round"
+              aria-label="Пауза и настройки"
+              onClick={() => {
+                setQuick(false);
+                setPaused(true);
+              }}
+            >
+              <Pause fill="currentColor" size={18} />
             </button>
           </div>
+          {quick && (
+            <div className="quick">
+              <button
+                className="round"
+                aria-label="Показать FPS"
+                aria-pressed={prefs.stats}
+                onClick={() => change('stats', !prefs.stats)}
+              >
+                <Gauge />
+              </button>
+              {cycle.map((id) => (
+                <button
+                  key={id}
+                  aria-pressed={view === id}
+                  onClick={() => {
+                    camera(id);
+                    setQuick(false);
+                  }}
+                >
+                  {views[id]}
+                </button>
+              ))}
+            </div>
+          )}
+          <button
+            className="round headlight"
+            aria-label="Фары"
+            aria-pressed={lights}
+            onClick={() => {
+              engine.current?.setHeadlights(!lights);
+              setLights(!lights);
+            }}
+          >
+            <svg viewBox="0 0 30 24" fill="none" stroke="currentColor" strokeLinecap="round">
+              <path d="M13 4Q9 12 13 20Q27 20 27 12Q27 4 13 4ZM3 5H8M2 10H7M2 15H7M3 20H8" />
+            </svg>
+          </button>
           {prefs.stats && (
             <output className="diagnostics">
               {stats?.fps ?? 0} FPS · {stats?.drawCalls} выз. · {Math.round((stats?.triangles ?? 0) / 1000)}{' '}
@@ -280,34 +365,34 @@ export default function App() {
             </output>
           )}
           {notice && <output className="notice">{notice}</output>}
+          <div className="strip" />
           <div className="instrument">
-            <div className="glass meter cluster">
-              <div className="reading">
-                <strong>{Math.round(phys?.speedKmh ?? 0)}</strong>
-                <small>км/ч</small>
-                <b>{gear}</b>
-              </div>
-              <div className="tach">
-                <i style={{transform: 'scaleX(' + Math.min(1, rpm / 6500) + ')'}} />
-              </div>
+            <div className="dial speed">
+              <b>{Math.round(phys?.speedKmh ?? 0)}</b>
+              <small>км/ч</small>
+            </div>
+            <div className="warningLights">
+              <Power data-active={running} />
+              <CircleParking data-active={parking || phys?.handbrake} />
               <div className="rev">
-                <span>{rpm} об/мин</span>
-                <span>{drive?.shiftHint === 'UP' ? '↑' : drive?.shiftHint === 'DOWN' ? '↓' : ''} 5 МТ</span>
+                <div style={{transform: 'scaleX(' + Math.min(1, rpm / 6200) + ')'}} />
               </div>
+              <span>{drive?.shiftHint === 'UP' ? '↑' : drive?.shiftHint === 'DOWN' ? '↓' : ''}</span>
+              <Camera data-active={view === 'interior'} />
+            </div>
+            <div className="dial gear">
+              <b>{gear}</b>
+              <small>{(rpm / 1000).toFixed(2)}</small>
             </div>
           </div>
           {prefs.buttons && !paused && (
             <DriveControls
               input={input}
               gear={gear}
-              assist={prefs.assist}
               wheel={prefs.wheel}
               parking={parking}
-              toggleParking={() => {
-                input.handbrakeLatch = !input.handbrakeLatch;
-                setParking(input.handbrakeLatch);
-              }}
-              shift={(g) => engine.current?.requestGear(g)}
+              toggleParking={toggleParking}
+              shift={shift}
             />
           )}
         </div>
@@ -326,8 +411,7 @@ export default function App() {
               <fieldset>
                 <legend>Управление</legend>
                 {toggle('buttons', 'Сенсорные кнопки')}
-                {toggle('wheel', 'Руль вместо стрелок')}
-                {toggle('assist', 'Помощь со сцеплением')}
+                {toggle('wheel', 'Экранный руль')}
                 {slider('sensitivity', 'Чувствительность', 0.4, 2.2, 0.1)}
                 {toggle('haptics', 'Вибрация')}
                 {toggle('muted', 'Звук', true)}
@@ -375,6 +459,42 @@ export default function App() {
                   </select>
                 </label>
               </fieldset>
+              <fieldset className="customCar">
+                <legend>Кузов Приоры</legend>
+                <p>{model?.file.name ?? 'Штатная модель'}</p>
+                <input
+                  hidden
+                  ref={picker}
+                  type="file"
+                  accept=".glb,model/gltf-binary"
+                  aria-label="Файл GLB"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (file) void changeModel({file, reverse: false});
+                  }}
+                />
+                <button disabled={importing} onClick={() => picker.current?.click()}>
+                  Выбрать GLB
+                </button>
+                {model && (
+                  <>
+                    <button
+                      disabled={importing}
+                      onClick={() => changeModel({...model, reverse: !model.reverse})}
+                    >
+                      Развернуть кузов
+                    </button>
+                    <button disabled={importing} onClick={() => changeModel(null)}>
+                      Вернуть штатный
+                    </button>
+                  </>
+                )}
+                <p>
+                  Внешний вид меняется для камер снаружи. В салоне остаются штатные приборы, руль и рычаг.
+                </p>
+                {modelMessage && <output role="status">{modelMessage}</output>}
+              </fieldset>
               <fieldset>
                 <legend>Положение камеры</legend>
                 {slider('seat', 'Сиденье', -0.22, 0.22, 0.01)}
@@ -385,9 +505,12 @@ export default function App() {
               <div className="help">
                 <h3>Как тронуться</h3>
                 <p>
-                  {prefs.assist
-                    ? 'Нажмите газ для запуска и старта с нейтрали. Дальше выбирайте передачу кнопками − и +.'
-                    : 'Запустите двигатель кнопкой питания. Зажмите сцепление, выберите первую передачу и плавно отпустите сцепление, потянув палец вниз.'}
+                  Запустите двигатель кнопкой питания. Коснитесь верха сцепления и выберите 1. Дайте немного
+                  газа и плавно ведите палец по сцеплению вниз.
+                </p>
+                <p>
+                  Верх педали — 100%, низ — 0%. Сцепление остаётся в выбранном положении. Двойное касание
+                  отпускает его полностью. Для поворота смещайте палец от центра руля влево или вправо.
                 </p>
                 <p>
                   Для заднего хода остановитесь и выберите R. Смахните по свободной части экрана для обзора.
@@ -408,7 +531,7 @@ export default function App() {
                 <RotateCcw />
                 На старт
               </button>
-              <button className="solid" onClick={() => setPaused(false)}>
+              <button className="solid" disabled={importing} onClick={() => setPaused(false)}>
                 <Play size={16} fill="currentColor" />
                 Продолжить
               </button>

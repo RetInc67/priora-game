@@ -69,7 +69,7 @@ export class HapticManager {
     if (!this.enabled || this.now() < this.impactUntil) return false;
     return this.play(tones[kind], kind === 'tap' ? 75 : kind === 'slip' ? 95 : 150);
   }
-  contact(p: CarPhysicsTelemetry) {
+  contact(p: CarPhysicsTelemetry, driven = true) {
     if (!this.enabled) return;
     const time = this.now();
     if (p.impactMps > 0.65 && (time >= this.impactUntil || p.impactMps > this.previousImpact + 1)) {
@@ -88,11 +88,12 @@ export class HapticManager {
       this.bumpUntil = time + 145;
       this.slipUntil = Math.max(this.slipUntil, time + 85);
       this.cue('bump');
-    } else if (this.launchReady && p.speedKmh > 1 && p.throttle > 0.18 && p.groundedCount >= 2) {
+    } else if (driven && this.launchReady && p.speedKmh > 1 && p.throttle > 0.18 && p.groundedCount >= 2) {
       this.launchReady = false;
       this.slipUntil = time + 100;
       this.cue('launch');
     } else if (
+      driven &&
       p.throttle > 0.35 &&
       p.groundedCount >= 2 &&
       time >= this.slipUntil &&

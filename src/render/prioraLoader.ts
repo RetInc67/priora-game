@@ -1,3 +1,5 @@
+import type {Exterior} from './localCar';
+import {createInstruments} from './instruments';
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {DRACOLoader} from 'three/addons/loaders/DRACOLoader.js';
@@ -46,8 +48,10 @@ export interface PrioraVehicleAsset {
   setHeadlights: (on: boolean) => void;
   setBrakeLights: (intensity: number) => void;
   setLod: (tier: PrioraLodTier) => void;
+  setExterior: (exterior: Exterior | null) => void;
   setShadows: (enabled: boolean, castDynamic?: boolean) => void;
   setCabinLight: (on: boolean) => void;
+  updateGauges: (rpm: number, kmh: number) => void;
   dispose: () => void;
 }
 
@@ -90,10 +94,10 @@ function upgradeMaterialToPBR(
   if (/Car_Paint/i.test(name)) {
     return new THREE.MeshPhysicalMaterial({
       name,
-      color: new THREE.Color(0x151e28),
+      color: new THREE.Color(0x1b4778),
       metalness: 0.56,
       roughness: 0.25,
-      clearcoat: 0.9,
+      clearcoat: 0.76,
       clearcoatRoughness: 0.1,
       envMapIntensity: 0.95,
       side: THREE.DoubleSide,
@@ -220,7 +224,7 @@ function upgradeMaterialToPBR(
   if (/Black_Plastic|Plastic_Black_5|priora_obivka3/i.test(name)) {
     const isTrim = /Plastic_Black_5/i.test(name);
     const isFabric = /priora_obivka3/i.test(name);
-    const colorHex = isTrim ? 0x242832 : isFabric ? 0x20242c : 0x1c1f26;
+    const colorHex = isTrim ? 0x252c36 : isFabric ? 0x232737 : 0x151920;
     return new THREE.MeshStandardMaterial({
       name,
       color: new THREE.Color(colorHex),
@@ -307,8 +311,8 @@ function applyRearGlassTint(mesh: THREE.Mesh): void {
         float isWindshield = smoothstep(0.2, 0.8, vGlassZone) * (1.0 - isRearSide);
         float insideView = gl_FrontFacing ? 1.0 : 0.42;
         diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.05, 0.08, 0.11), isRearSide * 0.65);
-        diffuseColor.a = mix(0.09, 0.13, isWindshield);
-        diffuseColor.a = mix(diffuseColor.a, 0.46, isRearSide);
+        diffuseColor.a = mix(0.09, 0.055, isWindshield);
+        diffuseColor.a = mix(diffuseColor.a, 0.32, isRearSide);
         diffuseColor.a *= mix(1.0, insideView, max(isWindshield, isRearSide));`,
       );
   };
@@ -1092,9 +1096,10 @@ export async function loadPrioraModel(options: {
 
   // Lightweight non-shadow cabin dome light positioned below the roof liner so dashboard, wheel,
   // shifter, and seats stay clearly visible without bleeding through the exterior roof.
-  const cabinDomeLight = new THREE.PointLight(0xfff4e2, 2.0, 2.5, 1.7);
-  cabinDomeLight.position.set(0.0, 0.88, 0.14);
+  const cabinDomeLight = new THREE.PointLight(0xe5f2ff, 0.38, 1.5, 1.3);
+  cabinDomeLight.position.set(0.26, 1.22, -0.15);
   cabinDomeLight.castShadow = false;
+  cabinDomeLight.visible = false;
   root.add(cabinDomeLight);
 
   // Subtle symmetric front headlight glow sprites (zero jagged white polygon artifacts!)
@@ -1199,8 +1204,8 @@ export async function loadPrioraModel(options: {
 
   const countActiveTriangles = (): number => {
     let total = 0;
-    root.traverse((obj) => {
-      if (obj instanceof THREE.Mesh && obj.visible) {
+    root.traverseVisible((obj) => {
+      if (obj instanceof THREE.Mesh) {
         total += countGeometryTriangles(obj.geometry);
       }
     });
@@ -1209,7 +1214,24 @@ export async function loadPrioraModel(options: {
 
   applyShadowAndLod();
 
+  let exterior: Exterior | null = null;
+  function showExterior() {
+    const cabin = cabinDomeLight.visible;
+    alignedStage.visible = cabin || !exterior;
+    if (exterior) exterior.root.visible = !cabin;
+    hlSpriteL.visible = hlSpriteR.visible = !exterior && !cabin;
+    asset.triangleCountActive = countActiveTriangles();
+  }
+  const instruments = createInstruments();
+  root.add(instruments.panel);
   const asset: PrioraVehicleAsset = {
+    updateGauges: instruments.update,
+    setExterior(next) {
+      if (exterior) disposeTree(exterior.root);
+      exterior = next;
+      if (next) root.add(next.root);
+      showExterior();
+    },
     root,
     bodyGroup,
     wheels: {steerFL, steerFR, hubRL, hubRR, wheelFL, wheelFR, wheelRL, wheelRR},
@@ -1235,6 +1257,8 @@ export async function loadPrioraModel(options: {
       wheelRR.rotation.x = state.wheels[3].spinAngleRad;
     },
     updateInteriorControls(steerNorm: number, gear: GearId, dt: number, vibrationIntensity = 0) {
+      if (exterior?.root.visible)
+        exterior.sync(asset.wheels, scaleToMeters, restWheelY.FL, lastBrakeLevel, headlightsOn);
       const clampedSteer = Math.max(-1, Math.min(1, steerNorm));
       // Already smoothed by steering rate, caster and render interpolation.
       _steerQuat.setFromAxisAngle(_steerAxis, clampedSteer * maxSteeringHalfRad);
@@ -1267,7 +1291,11 @@ export async function loadPrioraModel(options: {
       applyShadowAndLod();
     },
     setCabinLight(on: boolean) {
+      if (cabinDomeLight.visible === on) return;
+      instruments.panel.visible = on;
       cabinDomeLight.visible = on;
+      for (const hub of hubs) hub.visible = !on;
+      showExterior();
     },
     dispose() {
       disposeTree(root, [...upgradedMatCache.keys(), ...upgradedMatCache.values(), frontSplitOpticMat]);

@@ -16,3 +16,5 @@ webView.addJavascriptInterface(haptics, "AndroidHaptics")
 Разместите содержимое dist в assets и отдавайте его через AndroidX WebViewAssetLoader с HTTPS. Для загрузки модулей, моделей и Draco нужен корректный MIME-тип JavaScript и WASM. При закрытии Activity вызовите `haptics.cancel()` и `webView.removeJavascriptInterface("AndroidHaptics")`.
 
 Начиная с API 26 при наличии регулировки амплитуды адаптер меняет силу удара. В браузере меняются длительность импульсов и интервалы. Системные настройки и поддержка устройства могут отключать отдачу.
+
+Для импорта GLB из меню передайте выбор файла из `WebChromeClient.onShowFileChooser` системному проводнику Android. Достаточно чтения выбранного URI. Выдавать приложению доступ ко всему накопителю не нужно. Если оболочка не реализует выбор файла, импорт доступен в Chrome для Android.

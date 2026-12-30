@@ -8,3 +8,5 @@ coverage/
 !.env.example
 
 public/models/
+
+public/spb_visual.glb

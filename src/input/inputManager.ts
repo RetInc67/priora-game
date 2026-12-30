@@ -25,6 +25,8 @@ export interface GamepadButtonTracker {
 
 export interface TouchInputState {
   steerActive: boolean;
+  steerTarget: number;
+  steerResponse: number;
   steerValue: number; // -1..+1 (+1 left, -1 right)
   throttle: number; // 0..1
   brake: number; // 0..1
@@ -116,6 +118,8 @@ export function computeHGateGearFromNorm(nx: number, ny: number): GearId {
 export function createTouchInputState(): TouchInputState {
   return {
     steerActive: false,
+    steerTarget: 0,
+    steerResponse: 22,
     steerValue: 0,
     throttle: 0,
     brake: 0,
@@ -266,4 +270,18 @@ export function combineInputSources(
   out.gamepadConnected = p.gamepad.connected;
   out.gamepadName = p.gamepad.name;
   return out;
+}
+
+/** Deadzone + gentle curve for finger steering, input and output both in -1..+1. */
+export function shapeTouchSteer(raw: number, deadzone = 0.03, exponent = 1.2): number {
+  const mag = Math.abs(raw);
+  if (mag <= deadzone) return 0;
+  const norm = Math.min(1, (mag - deadzone) / (1 - deadzone));
+  const curved = Math.pow(norm, exponent);
+  return raw < 0 ? -curved : curved;
+}
+
+/** Top of each pedal is full travel. End bands allow a thumb to reach both stops. */
+export function pedalPosition(y: number, top: number, height: number) {
+  return height > 0 ? clamp01((0.93 - (y - top) / height) / 0.86) : 0;
 }

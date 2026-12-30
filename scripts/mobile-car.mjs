@@ -1,3 +1,5 @@
+import {compact} from './mesh.mjs';
+import {Matrix4, Vector3} from 'three';
 import {NodeIO} from '@gltf-transform/core';
 import {KHRMaterialsUnlit} from '@gltf-transform/extensions';
 import {MeshoptSimplifier as simplify} from 'meshoptimizer';
@@ -30,28 +32,38 @@ for (const node of doc.getRoot().listNodes()) {
     const wheel = /pneu|jante|iron|metal|visse|frein|Bling|Default_Material|Material\.0/i.test(
       p.getMaterial().getName(),
     );
-    // Preserve the topology used for connected-component separation of the wheel and shifter.
+    // Protect the control assemblies while reducing the surrounding large meshes.
     const rig = /^Object_(116|117|121|122)$/.test(node.getName());
-    if (original.length > 1800 && !rig) {
-      const target = 3 * Math.floor((original.length * (wheel ? 0.24 : 0.56)) / 3);
-      const [reduced] = simplify.simplify(original, pos.getArray(), 3, target, wheel ? 0.004 : 0.0007, [
-        'Permissive',
-        'PreserveFolds',
-      ]);
-      if (reduced.length > 0) {
-        const [remap, count] = simplify.compactMesh(reduced);
-        for (const attr of p.listAttributes()) {
-          const values = attr.getArray(),
-            size = attr.getElementSize();
-          const out = new values.constructor(count * size);
-          for (let i = 0; i < remap.length; i++)
-            if (remap[i] < count) {
-              for (let k = 0; k < size; k++) out[remap[i] * size + k] = values[i * size + k];
-            }
-          attr.setArray(out);
+    if (original.length > 1200) {
+      let lock = null;
+      if (rig) {
+        lock = new Uint8Array(pos.getCount());
+        const transform = new Matrix4()
+          .makeRotationY(Math.atan2(0.44812976127128445, 0.8939685212930831) + Math.PI)
+          .multiply(new Matrix4().fromArray(node.getWorldMatrix()));
+        const v = new Vector3();
+        for (let i = 0; i < lock.length; i++) {
+          v.fromArray(pos.getArray(), 3 * i).applyMatrix4(transform);
+          const wheel = v.x > 0.14 && v.x < 0.54 && v.y > 0.05 && v.y < 0.42 && v.z > 0.34 && v.z < 0.55;
+          const gear = Math.abs(v.x) < 0.05 && v.y > -0.16 && v.y < 0.02 && v.z > 0.35 && v.z < 0.47;
+          if (wheel || gear) lock[i] = 1;
         }
-        idx.setArray(count < 65535 ? new Uint16Array(reduced) : reduced);
       }
+      const paint = /Car_Paint|glass/.test(p.getMaterial().getName());
+      const target = 3 * Math.floor((original.length * (wheel ? 0.065 : paint ? 0.28 : 0.16)) / 3);
+      const [reduced] = simplify.simplifyWithAttributes(
+        original,
+        pos.getArray(),
+        3,
+        p.getAttribute('NORMAL').getArray(),
+        3,
+        [0.002, 0.002, 0.002],
+        lock,
+        target,
+        wheel ? 0.013 : paint ? 0.0014 : 0.003,
+        ['Permissive', 'PreserveFolds'],
+      );
+      if (reduced.length) compact(p, reduced);
     }
     after += idx.getCount();
   }

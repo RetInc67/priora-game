@@ -4,11 +4,14 @@
   font-variant-numeric: tabular-nums;
   --ink: #192936;
   --muted: #46596b;
-  --edge: clamp(16px, 3vw, 54px);
-  --gap: clamp(8px, 1vw, 14px);
-  --bottom: max(env(safe-area-inset-bottom), clamp(17px, 5vh, 48px));
-  --key: clamp(62px, 8.4vw, 92px);
-  --tool: clamp(44px, 6.6vh, 52px);
+  --left: max(env(safe-area-inset-left), 1.6vw);
+  --right: max(env(safe-area-inset-right), 2vw);
+  --bottom: max(env(safe-area-inset-bottom), clamp(20px, 4.2vh, 41px));
+  --tool: clamp(40px, 9vh, 58px);
+  --wheel: clamp(110px, min(21vw, 36vh), 260px);
+  --pedal: clamp(54px, min(9.8vw, 17vh), 112px);
+  --gas: clamp(82px, min(15.6vw, 26vh), 186px);
+  --dial: clamp(50px, min(8.5vw, 15vh), 96px);
 }
 * {
   box-sizing: border-box;
@@ -98,256 +101,370 @@ button svg {
   -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
 }
-button:active,
-button[data-held] {
-  transform: scale(0.94) translateY(2px);
-}
-button.glass:active,
-button[data-held],
-button[aria-pressed='true'],
-.solid {
-  color: white;
-  background: linear-gradient(150deg, #425664, #172530);
-  box-shadow:
-    inset 0 1px 2px #ffffff42,
-    0 3px 12px #11273750;
-}
-.top,
-.cluster,
-.sequence,
-.shifts,
-.reading,
-.location,
-.rev,
 header,
-footer {
+footer,
+.top,
+.quick,
+.gears,
+.pedals,
+.warningLights,
+.instrument {
   display: flex;
   align-items: center;
 }
-.top {
-  position: absolute;
-  top: max(env(safe-area-inset-top), clamp(12px, 3vh, 30px));
-  gap: var(--gap);
+.hud {
+  color: #fff;
+  text-shadow: 0 1px 3px #000b;
+  --line: 1.3px solid #fff7;
+  --panel: linear-gradient(145deg, #29344370, #060c15a3);
 }
-.start,
-.steering,
-.diagnostics {
-  left: max(var(--edge), env(safe-area-inset-left));
+.hud button {
+  text-shadow: inherit;
+  font-weight: 600;
 }
-.end,
-.pedals {
-  right: max(var(--edge), env(safe-area-inset-right));
+.round,
+.quick button,
+.pedal,
+.gate {
+  border: var(--line);
+  background: var(--panel);
+  border-radius: 999px;
+  box-shadow:
+    inset 0 1px 2px #ffffff18,
+    0 2px 6px #0002;
 }
-.tool {
+.round,
+.quick button {
   width: var(--tool);
   height: var(--tool);
-  border-radius: 16px;
+  color: #ffffffdb;
 }
-.view {
-  width: auto;
-  padding: 0 16px;
-  font-weight: 600;
-  min-width: 106px;
-  font-size: 14px;
+.hud button.round:active,
+.round[data-held],
+.quick button:active,
+.quick button[aria-pressed='true'],
+.round[aria-expanded='true'] {
+  background: #ffffffb8;
+  color: #142232;
+  transform: scale(0.94);
 }
-.location,
+.top,
+.quick,
 .diagnostics,
-.notice {
-  color: white;
-  text-shadow:
-    0 2px 6px #071c2fcc,
-    0 1px 2px #172b3c99;
-}
-.location {
-  gap: 6px;
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: 0.015em;
-  margin-left: 6px;
-}
-.diagnostics,
-.notice {
+.notice,
+.headlight,
+.gears,
+.steering,
+.pedals,
+.clutchSticky,
+.instrument,
+.strip {
   position: absolute;
+}
+.top,
+.quick {
+  top: max(env(safe-area-inset-top), 2.6vh);
+  right: var(--right);
+  gap: clamp(6px, 1vw, 18px);
+}
+.quick {
+  top: calc(max(env(safe-area-inset-top), 2.6vh) + var(--tool) + 7px);
+  z-index: 4;
+}
+.quick button:not(.round) {
+  width: auto;
+  padding: 0 14px;
+  font-size: 13px;
+  background: #101b28d9;
+}
+.quick button:not(.round)[aria-pressed='true'] {
+  background: #e8f3ff;
+  color: #101826;
+  text-shadow: none;
+}
+.ignition {
+  border-color: #ffb693de;
+  color: #ffcaab;
+  background: #381d19a3;
+}
+.ignition[aria-pressed='true'],
+.headlight[aria-pressed='true'] {
+  color: #87ffd7;
+  border-color: currentColor;
+  background: #102e2dc9;
+}
+.headlight {
+  left: var(--left);
+  bottom: var(--bottom);
+}
+.diagnostics,
+.notice {
+  padding: 6px 12px;
   font-size: 12px;
-  padding: 7px 12px;
   border-radius: 20px;
-  background: #1a293ba8;
+  background: #061321b8;
 }
 .diagnostics {
-  top: calc(var(--tool) + 5vh);
+  top: 3vh;
+  left: var(--left);
 }
 .notice {
+  top: 17%;
   left: 50%;
-  top: 19%;
   transform: translateX(-50%);
+  text-align: center;
   white-space: nowrap;
 }
-.cluster {
-  --side: 0;
-  transform: perspective(750px) translate3d(calc(var(--lat) * 3px), calc(var(--long) * 2px), 0)
-    rotateX(calc(7deg + var(--long) * 3.5deg)) rotateY(calc(var(--side) * 7deg - var(--lat) * 4deg))
-    rotateZ(calc(var(--lat) * -1.6deg));
-  will-change: transform;
-}
-.steering,
-.pedals {
-  position: absolute;
-  bottom: var(--bottom);
-  gap: var(--gap);
-  align-items: flex-end;
-}
 .steering {
-  --side: 1;
-}
-.turn {
-  width: var(--key);
-  height: var(--key);
-  border-radius: 27%;
-}
-.turn svg {
-  width: 50%;
-  height: 50%;
-  stroke-width: 2;
+  width: var(--wheel);
+  height: var(--wheel);
+  left: calc(var(--left) + var(--tool) * 0.68);
+  bottom: var(--bottom);
 }
 .rim {
-  width: calc(var(--key) * 1.78);
-  aspect-ratio: 1;
+  width: 100%;
+  height: 100%;
+  color: #ffffff85;
   border-radius: 50%;
+  background: radial-gradient(circle, #080e1987 2%, #111d292b 60%, #0d162067);
+  clip-path: circle(50%);
 }
 .rim svg {
-  width: 92%;
-  height: 92%;
-  stroke-width: 5;
-  transform: rotate(calc(var(--steer) * -165deg));
-}
-.clutch {
-  position: absolute;
-  bottom: calc(100% + 13px);
-  left: 0;
-  padding: 0 18px;
-  font-size: 13px;
-  font-weight: 600;
-  height: 46px;
-}
-.pedals {
-  --side: -1;
-}
-.pedal {
-  flex-direction: column;
-  gap: 12px;
-  justify-content: flex-end;
-  padding: 16px 0 12px;
-  text-transform: uppercase;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-}
-.gas {
-  height: calc(var(--key) * 1.53);
-  width: calc(var(--key) * 0.86);
-}
-.brake {
-  height: calc(var(--key) * 1.13);
-  width: calc(var(--key) * 1.02);
-}
-.pedal i {
-  width: 51%;
-  flex: 1;
-  background: repeating-linear-gradient(0deg, currentColor 0 3px, transparent 3px 8px);
-  opacity: 0.64;
-  border-radius: 5px;
-}
-.gas i {
-  background: repeating-linear-gradient(90deg, currentColor 0 3px, transparent 3px 8px);
-}
-.shifts {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 14px);
-  gap: var(--gap);
-}
-.park,
-.sequence {
-  border-radius: 16px;
-  height: var(--tool);
-}
-.park {
-  width: var(--tool);
-}
-.sequence button {
+  width: 100%;
   height: 100%;
-  width: calc(var(--key) * 0.65);
-  min-width: 44px;
+  will-change: transform;
 }
-.sequence:before {
-  content: '';
-  height: 45%;
-  width: 1px;
-  background: #19293633;
-  order: 1;
+.rim[data-held] {
+  color: #fff;
 }
-.sequence button:last-child {
-  order: 2;
-}
-.instrument {
+.turn {
   position: absolute;
-  bottom: var(--bottom);
-  left: 50%;
-  transform: translateX(-50%);
+  top: 3%;
+  opacity: 0.82;
 }
-.meter {
-  flex-direction: column;
-  align-items: stretch;
-  width: clamp(160px, 17vw, 208px);
-  padding: 12px 18px 13px;
-  border-radius: 23px;
+.left {
+  left: calc(var(--tool) * -0.68);
 }
-.reading {
-  gap: 7px;
+.right {
+  right: calc(var(--tool) * -0.68);
 }
-.reading strong {
-  font-size: clamp(38px, 4.6vw, 54px);
-  line-height: 1;
-  font-weight: 600;
-  letter-spacing: -0.06em;
+.buttonsOnly {
+  left: var(--left);
+  bottom: calc(var(--bottom) + 8px);
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
 }
-.reading small {
-  font-size: 12px;
-  color: var(--muted);
-  align-self: flex-end;
-  padding-bottom: 4px;
+.buttonsOnly .turn {
+  position: static;
+  width: 46%;
+  height: 50%;
+  border-radius: 24px;
 }
-.reading b {
-  font-size: 21px;
-  font-weight: 550;
-  margin-left: auto;
+.gears {
+  right: var(--right);
+  gap: 12px;
+  bottom: calc(var(--bottom) + var(--gas) + clamp(8px, 2.4vh, 24px));
+  align-items: flex-end;
+}
+.park[aria-pressed='true'] {
+  background: #611010bd;
+  color: #ff8676;
+  border-color: currentColor;
+}
+.gate {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: 36% 28% 36%;
+  width: clamp(116px, 32vh, 190px);
+  height: clamp(94px, 26vh, 148px);
+  border-radius: 18px;
+  pointer-events: auto;
+  touch-action: none;
+  background: linear-gradient(155deg, #202a3791, #080c14a6);
+}
+.gate svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0.46;
+}
+.gate button {
+  font-size: clamp(15px, 3.8vh, 22px);
+  position: relative;
+  font-style: italic;
+}
+.gate button:nth-of-type(4) {
+  grid-column: 1/-1;
+}
+.gate span {
+  width: clamp(25px, 6.8vh, 36px);
+  aspect-ratio: 1;
   display: grid;
   place-items: center;
-  height: 34px;
-  width: 33px;
-  border-radius: 10px;
-  background: var(--ink);
-  color: white;
-  box-shadow: 0 2px 3px #12243624;
+  border-radius: 50%;
 }
-.tach {
-  height: 6px;
-  background: #23384d29;
-  margin: 10px 0 6px;
-  mask-image: repeating-linear-gradient(90deg, black 0 4%, transparent 4% 5%);
+.gate button[aria-pressed='true'] span {
+  background: #fffffff5;
+  color: #142231;
+  text-shadow: none;
+  box-shadow: 0 0 0 2px #ffffff30;
 }
-.tach i {
-  display: block;
-  height: 100%;
-  background: #213747;
-  transform-origin: left;
-  transition: transform 0.1s linear;
+.gate button:nth-of-type(4) span {
+  background: #162431;
+}
+.gate button:nth-of-type(4)[aria-pressed='true'] span {
+  background: #b4ffdc;
+  color: #0f3628;
+}
+.pedals {
+  bottom: var(--bottom);
+  right: calc(var(--right) + 7px);
+  align-items: flex-end;
+  gap: clamp(9px, 1.4vw, 25px);
+}
+.pedal {
+  width: var(--pedal);
+  height: calc(var(--gas) * 0.8);
+  position: relative;
+  align-items: flex-end;
+  padding-bottom: 7px;
+  overflow: hidden;
+  border-radius: clamp(12px, 3.2vh, 20px);
+  transform: skewX(-7deg);
+  --travel: 0;
+}
+.pedal.throttle {
+  height: var(--gas);
+  width: calc(var(--pedal) * 0.93);
+}
+.pedal.clutchSticky {
+  left: calc(var(--left) + var(--wheel) + var(--tool) * 0.98 + 10px);
+  position: absolute;
+  bottom: var(--bottom);
+  height: calc(var(--gas) * 0.98);
+  transform: skewX(7deg);
+}
+.pedal .tread {
+  position: absolute;
+  top: 18%;
+  bottom: 31%;
+  width: 57%;
+  border-top: 5px double currentColor;
+  background: radial-gradient(circle at center, transparent 0 22%, currentColor 25% 35%, transparent 42%) 0
+    0 / 33.333% 50%;
+  opacity: 0.65;
+}
+.throttle .tread,
+.clutchSticky .tread {
+  background-size: 33.333% 33.333%;
+}
+.pedal small {
+  font-size: clamp(9px, min(1.45vw, 2.7vh), 14px);
+  position: relative;
+  letter-spacing: 0.015em;
+}
+.fill {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(#ecf9ff88, #c6e8ff37);
+  transform: scaleY(var(--travel));
+  transform-origin: bottom;
+}
+.pedal[data-held],
+.clutchSticky[data-pct]:not([data-pct='0']) {
+  border-color: #fff;
+  background-color: #172332ad;
+}
+.pedal[data-held] .tread,
+.clutchSticky[data-pct]:not([data-pct='0']) .tread {
+  opacity: 0.13;
+}
+.pedal[data-held]:after,
+.clutchSticky[data-pct]:not([data-pct='0']):after {
+  content: attr(data-pct) '%';
+  position: absolute;
+  top: 34%;
+  font-size: clamp(15px, 4vh, 23px);
+  font-weight: bold;
+}
+.strip {
+  bottom: 0;
+  width: 100%;
+  height: calc(var(--bottom) * 0.72);
+  background: linear-gradient(#181f2782, #0e1219cc 80%, #96201cb8);
+  border-bottom: 2px solid #bc2920;
+}
+.instrument {
+  bottom: max(-7px, calc(env(safe-area-inset-bottom) - 13px));
+  width: 37%;
+  left: 31.5%;
+  justify-content: space-between;
+  transform: translate(calc(var(--lat) * 3px), calc(var(--long) * 2px)) rotateX(calc(var(--long) * -4deg))
+    rotateY(calc(var(--lat) * 4deg));
+}
+.dial {
+  flex: 0 0 var(--dial);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at 50% 30%, #424446, #191c21 66%);
+  border: calc(var(--dial) * 0.075) solid #952921;
+  box-shadow:
+    0 0 0 2px #141619ac,
+    inset 0 2px 3px #0008;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  padding-bottom: 4px;
+}
+.dial b {
+  font-size: calc(var(--dial) * 0.384);
+  font-weight: 800;
+  line-height: 1;
+  font-style: italic;
+  letter-spacing: -0.03em;
+}
+.dial small {
+  font-size: calc(var(--dial) * 0.17);
+  font-weight: 600;
+}
+.warningLights {
+  gap: 1vw;
+  align-self: flex-end;
+  height: calc(var(--dial) * 0.6);
+  padding-bottom: 10px;
+}
+.warningLights svg {
+  width: clamp(13px, 3.5vh, 22px);
+  opacity: 0.5;
+}
+.warningLights svg[data-active='true'] {
+  opacity: 1;
+  color: #a6fce1;
+}
+.warningLights svg:nth-child(2)[data-active='true'] {
+  color: #ff5349;
+}
+.warningLights span {
+  font-size: 16px;
+  width: 9px;
 }
 .rev {
-  font-size: 10px;
-  font-weight: 600;
-  justify-content: space-between;
-  color: var(--muted);
+  width: clamp(45px, 7vw, 138px);
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: #091017aa;
+  box-shadow: 0 0 0 1px #ffffff46;
+}
+.rev div {
+  height: 100%;
+  background: #a7ffd4;
+  transform-origin: left;
 }
 .veil {
   background: #1b304560;
@@ -489,30 +606,8 @@ footer button,
   border-radius: 14px;
   padding: 0 17px;
 }
+
 @media (max-height: 500px) {
-  :root {
-    --bottom: max(14px, env(safe-area-inset-bottom));
-    --key: clamp(58px, 17vh, 75px);
-  }
-  .meter {
-    padding: 9px 14px;
-    width: 156px;
-  }
-  .reading strong {
-    font-size: 35px;
-  }
-  .reading b {
-    font-size: 18px;
-    height: 29px;
-    width: 29px;
-  }
-  .tach {
-    margin: 7px 0 4px;
-    height: 5px;
-  }
-  .notice {
-    top: 21%;
-  }
   .menu {
     padding: 6px 18px 10px;
   }
@@ -523,141 +618,172 @@ footer button,
     padding-top: 7px;
   }
 }
-@media (max-width: 680px) {
-  :root {
-    --edge: 14px;
-    --gap: 7px;
-    --key: clamp(54px, 14vw, 74px);
+@media (max-width: 750px) {
+  .instrument {
+    width: 32%;
+    left: 34%;
   }
-  .location {
+  .warningLights {
+    gap: 5px;
+  }
+  .warningLights span,
+  .warningLights svg:last-child {
     display: none;
   }
-  .tool {
-    width: 44px;
-    height: 44px;
+  .notice {
+    top: 23%;
   }
-  .view {
-    width: auto;
-    padding: 0 12px;
-  }
+}
+@media (max-width: 680px) {
   .options {
     grid-template-columns: 1fr;
   }
   .menu {
     padding: 10px 15px 14px;
   }
+  .warningLights svg:first-child {
+    display: none;
+  }
 }
-@media (max-width: 560px) and (orientation: portrait) {
+@media (orientation: portrait), (max-width: 620px) {
   :root {
-    --key: clamp(54px, 16vw, 76px);
+    --left: max(10px, env(safe-area-inset-left));
+    --right: max(12px, env(safe-area-inset-right));
+    --dial: 54px;
   }
   .instrument {
+    width: 50%;
+    left: 25%;
     bottom: auto;
-    top: calc(75px + env(safe-area-inset-top));
+    top: calc(68px + env(safe-area-inset-top));
   }
-  .meter {
-    width: 158px;
-    padding: 10px 16px;
+  .warningLights {
+    background: #122031aa;
+    align-self: center;
+    border-radius: 20px;
+    justify-content: center;
+    padding: 0 7px;
   }
   .notice {
-    top: auto;
-    bottom: 32%;
-    max-width: 92vw;
+    top: calc(134px + env(safe-area-inset-top));
+    max-width: 95vw;
     white-space: normal;
-    text-align: center;
   }
   .diagnostics {
-    top: calc(178px + env(safe-area-inset-top));
-    left: 50%;
-    transform: translateX(-50%);
-    white-space: nowrap;
+    top: calc(176px + env(safe-area-inset-top));
+  }
+  .quick {
+    top: calc(66px + env(safe-area-inset-top));
+  }
+  .hud:has(.quick) .instrument {
+    visibility: hidden;
+  }
+  .gate {
+    width: 120px;
+    height: 97px;
+  }
+}
+@media (orientation: portrait) {
+  :root {
+    --wheel: clamp(94px, 30vw, 186px);
+    --tool: clamp(38px, 10.2vw, 52px);
+    --pedal: clamp(47px, 14vw, 90px);
+    --gas: clamp(92px, 26vw, 152px);
   }
   .steering {
     bottom: calc(var(--bottom) + 5px);
   }
+  .pedal.clutchSticky {
+    left: calc(var(--left) + var(--tool) * 0.8);
+    bottom: calc(var(--bottom) + var(--wheel) + 12px);
+  }
+  .headlight {
+    bottom: calc(var(--bottom) + var(--wheel) + 16px);
+    left: calc(var(--left) + var(--tool) * 1.1 + var(--pedal));
+  }
+  .warningLights svg {
+    display: none;
+  }
+  .rev {
+    width: 36px;
+  }
 }
-@media (max-width: 520px) and (orientation: landscape) {
+@media (max-height: 335px) and (orientation: landscape) {
+  .gate {
+    height: 84px;
+    width: 106px;
+  }
+  .quick {
+    left: 12px;
+    right: auto;
+    top: 8px;
+  }
+  .quick button:not(.round) {
+    padding: 0 7px;
+  }
+  .pedal.clutchSticky {
+    left: calc(var(--left) + var(--wheel) + var(--tool) * 0.8);
+  }
+  .warningLights {
+    display: none;
+  }
   .instrument {
-    bottom: auto;
-    top: 64px;
-  }
-  .meter {
-    width: 128px;
-    padding: 6px 10px;
-  }
-  .reading strong {
-    font-size: 28px;
-  }
-  .reading small {
-    font-size: 10px;
+    width: 22%;
+    left: 39%;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .cluster {
+  .instrument {
     transform: none;
   }
-  button,
-  .tach i {
+  button {
     transition: none;
   }
 }
 
-/* Keep the centre of the dashboard and the whole steering rim in view. */
-@media (min-width: 681px) {
-  .instrument {
-    bottom: auto;
-    top: max(env(safe-area-inset-top), clamp(12px, 3vh, 30px));
-  }
-  .meter {
-    display: grid;
-    grid-template-columns: auto 90px;
-    column-gap: 13px;
-    width: auto;
-    padding: 9px 14px;
-    border-radius: 17px;
-  }
-  .reading {
-    grid-row: 1/3;
-    align-self: center;
-    gap: 6px;
-  }
-  .reading strong {
-    font-size: 34px;
-  }
-  .reading b {
-    font-size: 17px;
-    width: 27px;
-    height: 29px;
-    border-radius: 9px;
-  }
-  .reading small {
-    font-size: 11px;
-    margin-right: 4px;
-  }
-  .rev {
-    font-size: 10px;
-  }
-  .tach {
-    margin: 4px 0;
-    height: 6px;
-  }
+.customCar button {
+  margin: 2px 6px 4px 0;
+  padding: 0 12px;
+  min-height: 40px;
+  font-size: 14px;
+  border-radius: 12px;
+  background: #dbe7f0;
 }
-@media (min-width: 521px) and (max-width: 680px) {
-  .instrument {
-    bottom: auto;
-    top: 12px;
-    left: 40%;
-  }
-  .meter {
-    width: 140px;
-    padding: 7px 12px;
-  }
+.customCar p,
+.customCar output {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+  margin: 5px 0;
 }
-@media (min-width: 681px) and (max-width: 815px) {
-  .instrument {
-    left: 46%;
+.customCar output {
+  color: #8f3022;
+}
+
+@media (min-width: 621px) and (max-aspect-ratio: 2/1) and (orientation: landscape) {
+  :root {
+    --wheel: min(17vw, 36vh);
+    --pedal: min(8.7vw, 17vh);
   }
-  .location {
+  .instrument {
+    width: 27%;
+    left: 36.5%;
+  }
+  .warningLights svg:first-child,
+  .warningLights svg:last-child,
+  .warningLights span {
     display: none;
+  }
+}
+@media (min-width: 621px) and (max-aspect-ratio: 3/2) and (orientation: landscape) {
+  .instrument {
+    width: 24%;
+    left: 38%;
+  }
+  .warningLights {
+    display: none;
+  }
+  .dial {
+    flex-basis: 7.8vw;
   }
 }
